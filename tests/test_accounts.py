@@ -36,8 +36,8 @@ class AccountsTests(unittest.TestCase):
             self.assertNotIn('account_panel', accounts.status(directory))
 
     def test_account_alert_lights_the_ring_and_only_raises_it(self):
-        # A spent quota is graded by the installed accounts app; the ring follows the worse of
-        # sign-in state and that grade, and an unreadable grade changes nothing.
+        # The installed accounts app supplies provider notices. Only exhaustion and
+        # login faults reach the box ring, and both old and new tabs explain that choice.
         grades = {}
 
         class Opened:
@@ -58,14 +58,66 @@ class AccountsTests(unittest.TestCase):
             panel.write_text(json.dumps(dict(account_panel='/p', account_alert=url)))
             self.assertEqual('ok', accounts.status(directory)['status'])
             grades[url] = dict(ok=True, level='crit', reason='usage', use5h=None, use7d=100,
-                               reset7d='2026-11-08T13:00:00Z', thresholds={})
+                               reset7d='2026-11-08T13:00:00Z', thresholds={}, claudeWindow='7d')
+            grades[url]['notices'] = [dict(level='crit', kind='quota', agent='claude', window='7d', use=100,
+                                            reset='2026-11-08T13:00:00Z', group=None, exhausted=True)]
             spent = accounts.status(directory)
+            # A spent account stops every session of its provider: every app shows it (2026-12-01).
             self.assertEqual('critical', spent['status'])
-            self.assertEqual(dict(level='crit', reason='usage', use5h=None, use7d=100, reset5h=None,
-                                  reset7d='2026-11-08T13:00:00Z', rtDays=None, codexUse7d=None,
-                                  codexReset7d=None, thresholds={}), spent['account_alert'])
+            self.assertEqual(grades[url]['notices'][0], spent['notice'])
+            self.assertEqual(dict(level='crit', reason='usage', use7d=100,
+                                  reset7d='2026-11-08T13:00:00Z', thresholds={}, claudeWindow='7d'),
+                             spent['account_alert'])
+            self.assertEqual(dict(claude=spent['notice']), spent['notices'])
+            # Mixed deployment: older accounts apps report 96% as critical.
+            claude = dict(level='warn', kind='quota', agent='claude', window='7d', use=96, exhausted=False)
+            old_claude = dict(claude, level='crit')
+            del old_claude['exhausted']
+            grades[url] = dict(level='crit', reason='usage', use7d=96, notices=[old_claude])
+            low = accounts.status(directory)
+            self.assertEqual(claude, low['notices']['claude'])
+            self.assertIsNone(low['notice'])
+            self.assertEqual('ok', low['status'])
+            self.assertNotIn('account_alert', low)
+            old_claude['use'] = 100
+            self.assertEqual(True, accounts.status(directory)['notice']['exhausted'])
+            # Gemini (agy) and OpenCode are graded too, and their fields reach the Porthole.
+            grades[url] = dict(level='crit', reason='agy', agyUse=100, agyWindow='5h', agyGroup='GEMINI MODELS',
+                               agyReset='2026-11-26T13:00:00Z', agyErr='private detail')
+            agy = dict(level='crit', kind='quota', agent='agy', window='5h', use=100,
+                       reset='2026-11-26T13:00:00Z', group='GEMINI MODELS', exhausted=True)
+            grades[url]['notices'] = [agy, claude]
+            gemini = accounts.status(directory)
+            self.assertEqual(dict(agy=agy, claude=claude), gemini['notices'])
+            self.assertEqual(('critical', agy), (gemini['status'], gemini['notice']))
+            opencode = dict(level='crit', kind='quota', agent='opencode', window='monthly', use=100, exhausted=True)
+            grades[url] = dict(level='crit', reason='opencode', use7d=7, reset7d='2026-12-11T00:00:00Z',
+                               opencodeUse=100, opencodeWindow='monthly', notices=[opencode])
+            spent_key = accounts.status(directory)
+            self.assertEqual(('critical', opencode), (spent_key['status'], spent_key['notice']))
+            scoped = accounts.status(directory, session_scope=True)
+            self.assertEqual(dict(notice=None, notices=spent_key['notices'], account_panel='/p'), scoped)
+            # Pre-#155 browsers mistake an unfamiliar aggregate reason for Claude's quota.
+            self.assertNotIn('account_alert', spent_key)
+            revoked = dict(level='crit', kind='signed-out', agent='codex')
+            grades[url] = dict(level='crit', reason='codex-login', notices=[revoked])
+            signed_out_in_provider = accounts.status(directory)
+            self.assertEqual(revoked, signed_out_in_provider['notice'])
+            self.assertEqual(dict(level='crit', reason='codex-login'), signed_out_in_provider['account_alert'])
+            # A sign-in fault reaches every app too; the more severe box notice comes first.
+            expired = dict(level='warn', kind='key-expired', agent='opencode')
+            grades[url] = dict(level='crit', reason='agy', notices=[claude, expired])
+            boxed = accounts.status(directory)
+            self.assertEqual('warning', boxed['status'])
+            self.assertEqual(expired, boxed['notice'])
+            self.assertEqual(dict(claude=claude, opencode=expired), boxed['notices'])
+            grades[url] = dict(level='crit', reason='agy', notices=[expired, agy])
+            self.assertEqual(agy, accounts.status(directory)['notice'])
             grades[url] = dict(level='warn', reason='usage', use7d=90)
-            self.assertEqual('warning', accounts.status(directory)['status'])
+            legacy = accounts.status(directory)
+            self.assertEqual('ok', legacy['status'])
+            self.assertIsNone(legacy['notice'])
+            self.assertNotIn('account_alert', legacy)
             grades[url] = dict(level='none')
             self.assertEqual('ok', accounts.status(directory)['status'])
             panel.write_text(json.dumps(dict(account_panel='/p', account_alert='https://elsewhere.example/acct-alert')))
@@ -79,7 +131,9 @@ class AccountsTests(unittest.TestCase):
             panel.parent.mkdir(parents=True)
             panel.write_text(json.dumps(dict(account_panel='/p', account_alert=url)))
             grades[url] = dict(level='warn', reason='usage', use7d=90)
-            self.assertEqual('critical', accounts.status(directory)['status'])
+            signed_out = accounts.status(directory)
+            self.assertEqual('critical', signed_out['status'])
+            self.assertEqual(dict(level='crit', kind='signed-out', agent='claude'), signed_out['notice'])
 
     def test_status_recognizes_logout_and_hides_output(self):
         samples = [('claude', '{"loggedIn":false,"email":"private"}', 1),
@@ -138,7 +192,10 @@ class AccountsTests(unittest.TestCase):
                 for _ in range(2):
                     self.assertEqual('critical', accounts.status(directory)['status'])
                 current['codex'] = None
-                self.assertEqual('warning', accounts.status(directory)['status'])
+                # A status check that merely failed reaches Paseo, not the box ring.
+                unknown = accounts.status(directory)
+                self.assertEqual('ok', unknown['status'])
+                self.assertEqual(dict(level='warn', kind='unknown', agent='codex'), unknown['notices']['codex'])
                 current['codex'] = True
                 self.assertEqual('ok', accounts.status(directory)['status'])
 
@@ -171,6 +228,14 @@ class AccountsTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         accounts.action('claude', 'submit', root, 'two\nlines')
 
+                    (root / 'claude').write_text('#!/usr/bin/env bash\necho "If the browser didn\'t open, visit:"\n'
+                                                 'echo "https://claude.ai/oauth/authorize?z-token123"\n'
+                                                 'printf "Paste code here if prompted > "; read code; echo "$code" > got\n')
+                    (root / 'claude').chmod(0o755)
+                    flow = accounts.action('claude', 'login', root)
+                    self.assertEqual(dict(ok=True, url='https://claude.ai/oauth/authorize?z-token123', code=None, input='code'), flow)
+                    accounts.action('claude', 'cancel', root)
+
                     flow = accounts.action('codex', 'login', root)
                     self.assertEqual(('https://auth.openai.com/codex/device', 'PEFB-WHRWW', None), (flow['url'], flow['code'], flow['input']))
                     self.assertTrue(accounts.action('codex', 'check', root)['running'])
@@ -193,6 +258,43 @@ class AccountsTests(unittest.TestCase):
                     self.assertEqual('4/0Ab-code', self.wait_for(root / 'got'))
                     time.sleep(0.5)
                     # Signed in: still running, past the prompt (and the session is let go).
+                    self.assertEqual(dict(ok=True, running=True, waiting=False), accounts.action('agy', 'check', root))
+                    self.assertFalse(accounts.action('agy', 'check', root)['running'])
+
+                    # Transitional auth/plan screen must stay waiting instead of killing agy before saving tokens.
+                    (root / 'agy').write_text(
+                        '#!/bin/sh\ncd "%s"\n'
+                        'echo " Select login method:"; read pick\n'
+                        'echo " https://accounts.google.com/o/oauth2/auth?x=1"\n'
+                        'echo " paste the authorization code below:"; read code; echo "$code" > got\n'
+                        '[ "$code" = bad ] && exit 1\n'
+                        'clear; echo " Authenticating..."; sleep 1.2\n'
+                        'clear; echo " Do you trust the contents of this project?"; sleep 30\n' % root)
+                    (root / 'agy').chmod(0o755)
+                    (root / 'got').unlink()
+                    accounts.action('agy', 'login', root)
+                    accounts.action('agy', 'submit', root, '4/0Ab-code2')
+                    self.assertEqual('4/0Ab-code2', self.wait_for(root / 'got'))
+                    time.sleep(0.3)
+                    self.assertEqual(dict(ok=True, running=True, waiting=True), accounts.action('agy', 'check', root))
+                    time.sleep(1.2)
+                    self.assertEqual(dict(ok=True, running=True, waiting=False), accounts.action('agy', 'check', root))
+                    self.assertFalse(accounts.action('agy', 'check', root)['running'])
+
+                    # Trusted workspace skips trust prompt and lands on the `? for shortcuts` prompt.
+                    (root / 'agy').write_text(
+                        '#!/bin/sh\ncd "%s"\n'
+                        'echo " Select login method:"; read pick\n'
+                        'echo " https://accounts.google.com/o/oauth2/auth?x=1"\n'
+                        'echo " paste the authorization code below:"; read code; echo "$code" > got\n'
+                        '[ "$code" = bad ] && exit 1\n'
+                        'clear; echo " ? for shortcuts"; sleep 30\n' % root)
+                    (root / 'agy').chmod(0o755)
+                    (root / 'got').unlink()
+                    accounts.action('agy', 'login', root)
+                    accounts.action('agy', 'submit', root, '4/0Ab-code3')
+                    self.assertEqual('4/0Ab-code3', self.wait_for(root / 'got'))
+                    time.sleep(0.3)
                     self.assertEqual(dict(ok=True, running=True, waiting=False), accounts.action('agy', 'check', root))
                     self.assertFalse(accounts.action('agy', 'check', root)['running'])
 

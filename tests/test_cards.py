@@ -112,6 +112,110 @@ class CardTests(unittest.TestCase):
             self.cards.ingest(dict(self.event(peek=True), level='urgent'))
         self.assertEqual('2099-01-01T00:03:00+00:00', self.cards.feed()['messages'][0]['peek_at'])
 
+    def restrict_urgent(self):
+        (self.root/'state/box.toml').write_text(
+            '[notifications]\nurgent_groups = ["uptime:customer", "host:primary-host"]\n')
+
+    def test_notification_policy_normalizes_direct_ingest_spool_and_stored_cards(self):
+        # Apply a new policy to a previously urgent card without waiting for another event.
+        self.cards.ingest(dict(self.event(peek=True), level='urgent'))
+        self.restrict_urgent()
+        old = self.cards.feed()['messages'][0]
+        self.assertEqual(('normal', False, None), (old['level'], old['peek'], old['peek_at']))
+        self.cards.ingest(dict(self.event(peek=True), level='urgent'))
+        spool = card_delivery.ensure_spool(self.root)
+        event = dict(self.event(group='other', peek=True), level='urgent')
+        (spool/'new'/(event['id']+'.json')).write_text(json.dumps(event))
+        self.assertEqual({'inserted': 1}, card_delivery.scan(self.cards, spool))
+        self.assertTrue(all(card['level'] == 'normal' and not card['peek']
+                            for card in self.cards.feed()['messages']))
+        self.assertEqual(0, self.cards.feed()['counts']['urgent'])
+        self.assertEqual(0, self.cards.preview()['unread_count'])
+        for group in ('uptime:customer', 'host:primary-host'):
+            self.cards.ingest(dict(self.event(group=group, peek=True), level='urgent'))
+        allowed = [card for card in self.cards.feed()['messages'] if card['group'] in ('uptime:customer', 'host:primary-host')]
+        self.assertTrue(all(card['level'] == 'urgent' and card['peek'] for card in allowed))
+        # A prefix or a routine job on a major host is not an authorized outage group.
+        for group in ('uptime:customer:job', 'cron-silence:primary-host'):
+            self.cards.ingest(dict(self.event(group=group, peek=True), level='urgent'))
+        self.assertTrue(all(not card['peek'] for card in self.cards.feed()['messages'] if card['group'].startswith('cron-') or card['group'].endswith(':job')))
+
+    def test_policy_keeps_unit_read_forever_and_repairs_without_another_attempt(self):
+        self.restrict_urgent()
+        self.cards.ingest(self.unit_fault(peek=True))
+        first = self.unit_card()
+        self.assertEqual(('normal', False, None), (first['level'], first['peek'], first['peek_at']))
+        self.assertIsNotNone(first['read_at'])
+        self.assertGreater(first['send_next_at'], datetime.now(timezone.utc).isoformat())
+        self.assertEqual(0, self.unit_sends())
+        # A stopped service need not emit any further event to reach the repair agent.
+        self.age(episode_at=-timedelta(minutes=16), send_next_at=-timedelta(seconds=1))
+        self.assertEqual(1, self.unit_sends())
+        for minutes in (20, 60, 1440):
+            self.age(episode_at=-timedelta(minutes=minutes))
+            self.cards.ingest(self.unit_fault(peek=True, body='changed diagnosis'))
+            card = self.unit_card()
+            self.assertEqual((False, None, first['read_at']), (card['peek'], card['peek_at'], card['read_at']))
+        self.assertEqual(0, self.unit_sends())
+        self.assertEqual(0, self.cards.preview()['unread_count'])
+
+    def test_new_policy_hides_old_unit_peek_and_unread(self):
+        self.cards.ingest(self.unit_fault(peek=True))
+        self.assertIsNone(self.unit_card()['read_at'])
+        self.restrict_urgent()
+        card = self.unit_card()
+        self.assertEqual(('normal', False, None), (card['level'], card['peek'], card['peek_at']))
+        self.assertIsNotNone(card['read_at'])
+        self.assertEqual(0, self.cards.preview()['unread_count'])
+
+    def test_unit_repair_batch_posts_once_and_recovery_preserves_other_fault(self):
+        self.restrict_urgent()
+        for group, title in (('unit:a.service', 'A failed'), ('unit:b.service', 'B failed')):
+            self.cards.ingest(dict(self.event(group=group, peek=True), level='urgent', title=title))
+        with self.cards.db() as db:
+            db.execute('UPDATE cards SET send_next_at=?', ((datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat(),))
+        env = dict(self.BOT, SLACK_REPAIR_MENTION='<!subteam^S1> :robot_face:', SLACK_REPAIR_CHANNEL='repair-channel')
+        with patch('urllib.request.urlopen', return_value=self.slack_reply()) as request:
+            self.assertEqual(1, card_delivery.send_slack(self.cards, env))
+            self.assertEqual(0, card_delivery.send_slack(self.cards, env))
+            self.assertEqual(1, request.call_count)
+            posted = json.loads(request.call_args.args[0].data)
+            self.assertEqual('repair-channel', posted['channel'])
+            self.assertIn('2 unresolved', posted['text'])
+            self.assertIn('A failed', posted['text'])
+            self.assertIn('B failed', posted['text'])
+            self.assertIn('<!subteam^S1>', posted['text'])
+        self.assertTrue(all(card['slack_ts'] == '1.0' for card in self.cards.feed()['messages']))
+        self.cards.ingest(self.event(group='unit:a.service', resolves=True))
+        with patch('urllib.request.urlopen', return_value=self.slack_reply()) as request:
+            self.assertEqual(1, card_delivery.send_slack(self.cards, env))
+            edited = json.loads(request.call_args.args[0].data)
+            self.assertTrue(request.call_args.args[0].full_url.endswith('chat.update'))
+            self.assertIn('1 unresolved', edited['text'])
+            self.assertIn('✅ A failed', edited['text'])
+            self.assertIn('• B failed', edited['text'])
+
+    def test_unit_repair_batch_retries_all_members_and_keeps_backoff(self):
+        self.restrict_urgent()
+        for group in ('unit:a.service', 'unit:b.service'):
+            self.cards.ingest(dict(self.event(group=group), level='urgent'))
+        def due():
+            with self.cards.db() as db:
+                db.execute('UPDATE cards SET send_next_at=?', ((datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat(),))
+        due()
+        with patch('urllib.request.urlopen', side_effect=OSError('offline')):
+            self.assertEqual(0, card_delivery.send_slack(self.cards, self.BOT))
+        before = {card['group']: card['send_next_at'] for card in self.cards.feed()['messages']}
+        for group in before:
+            self.cards.ingest(dict(self.event(group=group), level='urgent'))
+        self.assertEqual(before, {card['group']: card['send_next_at'] for card in self.cards.feed()['messages']})
+        self.assertTrue(all(card['send_attempts'] == 1 for card in self.cards.feed()['messages']))
+        due()
+        with patch('urllib.request.urlopen', return_value=self.slack_reply()) as request:
+            self.assertEqual(1, card_delivery.send_slack(self.cards, self.BOT))
+            self.assertEqual(1, request.call_count)
+        self.assertTrue(all(card['sent_at'] and card['send_attempts'] == 2 for card in self.cards.feed()['messages']))
+
     def test_sweep_archives_idle_and_expires_old_receipts(self):
         first = self.event()
         self.cards.ingest(first)
@@ -161,26 +265,29 @@ class CardTests(unittest.TestCase):
         self.assertEqual({'inserted':1,'resolved':1},card_delivery.scan(self.cards,spool))
         self.assertEqual(0,self.cards.feed()['counts']['active'])
 
-    def test_flapping_unit_stays_one_card(self):
-        # Each auto restart sends ExecStopPost and OnFailure faults, then ExecStartPost recovery.
+    def test_flapping_unit_stays_one_quiet_card(self):
+        # Each auto restart sends an OnFailure fault, then ExecStartPost recovery (the ignis loop).
         # Memory-backed storage keeps 3,000 committed transactions from waiting on disk syncs.
         if os.path.isdir('/dev/shm'):
             memory = tempfile.TemporaryDirectory(dir='/dev/shm')
             self.addCleanup(memory.cleanup)
             self.cards = Cards(memory.name)
         unit = 'unit:stationdesk-fileview.service'
-        def fault(source):
-            return dict(self.event(), group=unit, source=source, level='urgent',
-                        title='App unit failed: stationdesk-fileview.service', peek=True)
-        for _ in range(1000):
-            self.cards.ingest(fault('systemd'))
-            self.cards.ingest(fault('stationdesk-card'))
+        def fault(body):
+            return dict(self.event(), group=unit, source='systemd', level='normal',
+                        title='App unit failed: stationdesk-fileview.service', body=body)
+        for index in range(1000):
+            self.cards.ingest(fault('attempt %d' % (index % 3)))
             self.cards.ingest(dict(self.event(), group=unit, resolves=unit))
         self.assertEqual(0,self.cards.feed()['counts']['active'])
-        self.assertEqual('reopened',self.cards.ingest(fault('systemd')))
+        self.assertEqual('reopened',self.cards.ingest(fault('attempt')))
         cards = self.cards.feed('all')['messages']
         self.assertEqual(1,len(cards))
-        self.assertEqual((2001,False,None,None),(cards[0]['count'],cards[0]['archived'],cards[0]['resolved_at'],cards[0]['read_at']))
+        self.assertEqual((1001,False,None),(cards[0]['count'],cards[0]['archived'],cards[0]['resolved_at']))
+        # Still inside its first 15 minutes: counted, never unread, never peeked.
+        self.assertIsNotNone(cards[0]['read_at'])
+        self.assertIsNone(cards[0]['peek_at'])
+        self.assertEqual(0,self.cards.feed()['counts']['unread'])
         self.assertGreater(cards[0]['last_at'],cards[0]['first_at'])
 
     def test_owner_archive_closes_card_for_good(self):
@@ -269,6 +376,60 @@ class CardTests(unittest.TestCase):
             self.assertEqual(0,card_delivery.send_slack(self.cards,hook))
             self.assertEqual(1,request.call_count)
 
+    def test_slack_not_sent_when_db_write_fails(self):
+        p = self.event(); p['level'] = 'urgent'
+        self.cards.ingest(p, grace=0)
+        import contextlib, sqlite3
+        class ReadOnlyCards:
+            def __init__(self, inner):
+                self._inner = inner
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+            def db(self):
+                @contextlib.contextmanager
+                def cm():
+                    conn = sqlite3.connect(f'file:{self._inner.path}?mode=ro', uri=True)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        yield conn
+                    finally:
+                        conn.close()
+                return cm()
+        ro = ReadOnlyCards(self.cards)
+        with patch('urllib.request.urlopen', return_value=self.slack_reply()) as request:
+            with self.assertRaises(sqlite3.OperationalError):
+                card_delivery.send_slack(ro, self.BOT)
+            self.assertEqual(0, request.call_count)
+
+    def test_slack_post_send_db_write_failure_keeps_backoff(self):
+        import contextlib, sqlite3
+        p = self.event(); p['level'] = 'urgent'
+        self.cards.ingest(p, grace=0)
+        calls = {'n': 0}
+        orig_db = self.cards.db
+        def flaky_db():
+            calls['n'] += 1
+            if calls['n'] == 3:
+                @contextlib.contextmanager
+                def fail_cm():
+                    raise sqlite3.OperationalError('database or disk is full')
+                    yield
+                return fail_cm()
+            return orig_db()
+        with patch.object(self.cards, 'db', side_effect=flaky_db), \
+             patch('urllib.request.urlopen', return_value=self.slack_reply()) as request:
+            with self.assertRaises(sqlite3.OperationalError):
+                card_delivery.send_slack(self.cards, self.BOT)
+            self.assertEqual(1, request.call_count)
+        # Next tick 2s later must not resend because claim already advanced send_next_at.
+        with patch('urllib.request.urlopen', return_value=self.slack_reply()) as request:
+            self.assertEqual(0, card_delivery.send_slack(self.cards, self.BOT))
+            self.assertEqual(0, request.call_count)
+        with self.cards.db() as db:
+            row = db.execute('SELECT send_attempts, send_next_at FROM cards WHERE card_id=?', (p['id'],)).fetchone()
+        self.assertEqual(1, row['send_attempts'])
+        self.assertIsNotNone(row['send_next_at'])
+
     def unit_fault(self, **kwargs):
         return dict(self.event(), group='unit:x.service', source='systemd', level='urgent', title='App unit failed', **kwargs)
 
@@ -282,6 +443,83 @@ class CardTests(unittest.TestCase):
         with patch('urllib.request.urlopen',side_effect=lambda *a,**k: self.slack_reply()) as request:
             card_delivery.send_slack(self.cards,self.BOT)
         return request.call_count
+
+    def unit_card(self):
+        return self.cards.feed('all')['messages'][0]
+
+    def test_unit_alerts_once_when_failing_past_its_episode_however_slow_the_attempts(self):
+        # Attempts spaced by start or stop timeouts never resolve in between: no attempt length matters.
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        for minutes in (3, 9, 14):
+            self.age(episode_at=-timedelta(minutes=minutes))
+            self.cards.ingest(dict(self.unit_fault(), level='normal', body='timeout %d' % minutes))
+            self.assertIsNotNone(self.unit_card()['read_at'])
+        self.age(episode_at=-timedelta(minutes=16))
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        card = self.unit_card()
+        self.assertEqual((None, True), (card['read_at'], card['peek']))
+        alerted = card['peek_at']
+        self.cards.transition(card['card_id'], 'read')
+        for _ in range(5):
+            self.cards.ingest(dict(self.unit_fault(), level='normal', body='other'))
+            self.cards.ingest(self.event(group='unit:x.service', resolves=True))
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        card = self.unit_card()
+        self.assertEqual(alerted, card['peek_at'])
+        self.assertIsNotNone(card['read_at'])
+
+    def test_unit_alert_posts_one_repair_request_and_recovery_edits_it(self):
+        env = dict(self.BOT, SLACK_REPAIR_MENTION='<!subteam^S1> :robot_face:', SLACK_REPAIR_CHANNEL='repair-channel')
+        def sends():
+            with patch('urllib.request.urlopen',side_effect=lambda *a,**k: self.slack_reply()) as request:
+                card_delivery.send_slack(self.cards,env)
+            return [json.loads(call.args[0].data) for call in request.call_args_list]
+        for _ in range(3):
+            self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        self.assertEqual([], sends())  # restarting quietly: nobody is asked yet
+        self.age(episode_at=-timedelta(minutes=16))
+        self.cards.ingest(dict(self.unit_fault(), level='normal', body='No such image'))
+        posted = sends()
+        self.assertEqual(1, len(posted))
+        self.assertTrue(posted[0]['text'].startswith('<!subteam^S1> :robot_face: 🔧 App unit failed on '))
+        self.assertIn('No such image', posted[0]['text'])
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        self.assertEqual([], sends())  # once per episode
+        self.cards.ingest(self.event(group='unit:x.service', resolves=True))
+        edited = sends()
+        self.assertEqual(1, len(edited))
+        self.assertTrue(edited[0]['text'].startswith('✅ Resolved: '))
+        self.assertEqual('1.0', edited[0]['ts'])
+
+    def test_unit_repair_request_retry_survives_later_attempts(self):
+        self.cards.ingest(dict(self.unit_fault(peek=True), level='normal'))
+        with patch('urllib.request.urlopen',side_effect=OSError('down')):
+            self.assertEqual(0, card_delivery.send_slack(self.cards,self.BOT))
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        self.age(send_next_at=-timedelta(seconds=1))
+        self.assertEqual(1, self.unit_sends())
+        # Recovery whose edit fails, then a crash after 20 healthy minutes: a new, quiet episode.
+        self.cards.ingest(self.event(group='unit:x.service', resolves=True))
+        with patch('urllib.request.urlopen',side_effect=OSError('down')):
+            card_delivery.send_slack(self.cards,self.BOT)
+        self.age(resolved_at=-timedelta(minutes=20), episode_at=-timedelta(minutes=40), send_next_at=-timedelta(seconds=1))
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        self.assertEqual(0, self.unit_sends())
+
+    def test_unit_given_up_alerts_at_once_and_a_healthy_gap_starts_a_quiet_episode(self):
+        self.cards.ingest(dict(self.unit_fault(peek=True), level='normal'))
+        card = self.unit_card()
+        self.assertEqual((None, True), (card['read_at'], card['peek']))
+        self.cards.ingest(dict(self.unit_fault(peek=True), level='normal'))
+        self.assertEqual(card['peek_at'], self.unit_card()['peek_at'])
+        self.cards.ingest(self.event(group='unit:x.service', resolves=True))
+        # Healthy for 20 minutes, then an occasional crash: a new episode, counted only.
+        self.age(resolved_at=-timedelta(minutes=20), episode_at=-timedelta(minutes=40))
+        self.cards.transition(card['card_id'], 'read')
+        self.cards.ingest(dict(self.unit_fault(), level='normal'))
+        card = self.unit_card()
+        self.assertIsNotNone(card['read_at'])
+        self.assertEqual(0, self.cards.feed()['counts']['unread'])
 
     def test_unit_fault_pages_only_after_a_fifteen_minute_episode(self):
         self.cards.ingest(self.unit_fault())

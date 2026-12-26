@@ -89,15 +89,67 @@ describe('fake-agy matrix', () => {
         // From fixtures/fake-agy.mjs's `models` subcommand output, not a hardcoded list.
         assert.ok(ids.includes('claude-opus-4-6-thinking'));
         // One row per family: the effort is picked in the thinking selector, not in the model name.
-        assert.ok(ids.includes('gemini-3.8-flash'));
-        assert.ok(!ids.includes('gemini-3.8-flash-high'));
+        assert.ok(ids.includes('gemini-4-hydrogen'));
+        assert.ok(!ids.includes('gemini-4-hydrogen-high'));
         // Live catalog (2026-10-21) also offers Gemini 4 Argon in all three efforts.
         assert.ok(ids.includes('gemini-4-argon'));
         assert.ok(!ids.includes('gemini-4-argon-high'));
-        assert.equal(modelOption.currentValue, 'gemini-3.8-flash');
+        assert.equal(modelOption.currentValue, 'gemini-4-hydrogen');
         const thinking = session.newSessionResponse.configOptions.find((o) => o.id === 'thinking');
         assert.equal(thinking.currentValue, 'medium');
       });
+    });
+  });
+
+  it('re-reads the provider catalog for the next session in the same adapter', async () => {
+    const binary = join(workDir, 'changing-catalog-agy.mjs');
+    const catalog = join(workDir, 'catalog.tsv');
+    await writeFile(binary, `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+if (process.argv[2] === 'models') {
+  process.stdout.write(readFileSync(${JSON.stringify(catalog)}));
+} else {
+  const child = spawn(${JSON.stringify(fakeAgyPath)}, process.argv.slice(2), { stdio: 'inherit' });
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));
+  child.on('exit', (code) => process.exit(code ?? 1));
+}
+`, { mode: 0o700 });
+    const { app } = newAgent({ binaryPath: binary });
+    let oldSession;
+    await acp.client().connectWith(app, async (cx) => {
+      const readModels = async () => {
+        const models = [];
+        await cx.buildSession(workDir).withSession(async (session) => {
+          oldSession ??= session.sessionId;
+          models.push(...session.newSessionResponse.configOptions
+            .find((option) => option.id === 'model').options.map((option) => option.value));
+        });
+        return models;
+      };
+      await writeFile(catalog, 'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n');
+      assert.deepEqual(await readModels(), ['gemini-4-carbon']);
+      await writeFile(catalog, 'gemini-4-neon-medium\tGemini 4 Neon (Medium)\n');
+      assert.deepEqual(await readModels(), ['gemini-4-neon']);
+    });
+    await writeFile(catalog,
+      'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n' +
+      'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n');
+    await acp.client().connectWith(newAgent({ binaryPath: binary, defaultModel: 'removed-model' }).app, async (cx) => {
+      const restored = await cx.request(acp.methods.agent.session.load,
+        { sessionId: oldSession, cwd: workDir, mcpServers: [] });
+      const model = restored.configOptions.find((option) => option.id === 'model');
+      assert.equal(model.currentValue, 'gemini-4-carbon');
+      assert.deepEqual(model.options.map((option) => option.value), ['gemini-4-hydrogen', 'gemini-4-carbon']);
+    });
+    await writeFile(catalog,
+      'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n' +
+      'gemini-4-carbon-high\tGemini 4 Carbon (High)\n');
+    await acp.client().connectWith(newAgent({ binaryPath: binary }).app, async (cx) => {
+      const restored = await cx.request(acp.methods.agent.session.load,
+        { sessionId: oldSession, cwd: workDir, mcpServers: [] });
+      assert.equal(restored.configOptions.find((option) => option.id === 'model').currentValue,
+        'gemini-4-hydrogen');
     });
   });
 
@@ -125,7 +177,7 @@ if (process.argv[2] === 'models') {
         assert.equal(reply.response.stopReason, 'end_turn');
       });
     });
-    const invalid = newAgent({ binaryPath: binary, defaultModel: 'gemini-3.8-flash-medium' });
+    const invalid = newAgent({ binaryPath: binary, defaultModel: 'gemini-4-hydrogen-medium' });
     await assert.rejects(acp.client().connectWith(invalid.app, async (cx) => {
       await cx.buildSession(workDir).withSession(async () => assert.fail('missing model must not open'));
     }), /Configured agy model is not in the live catalog/);

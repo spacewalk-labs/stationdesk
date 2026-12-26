@@ -98,7 +98,21 @@ because it goes to Slack; decision requests, mentions, hygiene and data freshnes
 Optional flags include `--body`, `--link`, and `--peek`. Open the inbox from the hub
 or Porthole on any bundled app. A run card starts Claude in a new devterm tmux
 session with its cwd and prompt; sign in to the installed agent CLI first.
-App failures send urgent cards automatically; successful starts resolve them.
+A failing app unit is restarted by systemd and counted quietly on one normal card;
+the CLI reports when systemd gives up, and the central box policy controls interruptions.
+A successful start resolves it.
+For a box that only pages on confirmed public-service or major-host outages, configure
+`state/box.toml` with an exact group allowlist:
+
+```toml
+[notifications]
+urgent_groups = ["uptime:api", "uptime:site", "host-down:primary-host", "host-down:secondary-host", "host-down:service-host"]
+```
+
+Groups outside this list are always normal and cannot peek, including historical cards and
+direct HTTP/spool publishers. Approval, login, freshness and local unit failures stay quiet.
+Only add an outage producer after checking what its group actually measures; a cron silence
+group does not establish that its host is down. Without this setting existing box behavior is preserved.
 
 Slack is optional. Put `SLACK_WEBHOOK_URL=...`, or `SLACK_BOT_TOKEN=...` plus
 `SLACK_CHANNEL=...`, in `~/.config/stationdesk/slack.env` (mode 0600).
@@ -106,6 +120,10 @@ Urgent cards wait 300 seconds before sending; `SLACK_GRACE_SECONDS` overrides it
 An app-unit failure waits until the failure has lasted 15 minutes; a re-failure within
 15 minutes of recovery continues the same episode. Recovery before sending cancels the
 notification, and recovery never posts: it only edits a bot message that was sent.
+With the notification allowlist, routine unit faults lasting 15 minutes are sent quietly to Slack,
+with all due faults grouped into one repair request. `SLACK_REPAIR_MENTION=<raw Slack markup>`
+`SLACK_REPAIR_CHANNEL` routes these requests to a separate channel from urgent pages.
+The mention can tag the repair agent. Recovery updates the shared message while retaining other unresolved faults.
 Without the file, nothing is sent. Once a week one normal inbox card counts the events
 that never paged (normal cards and urgent ones that recovered first); it is not sent to Slack.
 The local HTTP ingest is `POST /monitor/api/ingest`, with JSON and

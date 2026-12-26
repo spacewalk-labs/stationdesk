@@ -11,8 +11,8 @@ import urllib.request
 import uuid
 
 
-# A systemd unit fault pages only when it has lasted this long. A re-failure within
-# the same span of its recovery continues the episode, so a flapping unit still pages.
+# A systemd unit fault alerts the inbox and pages only when it has lasted this long. A
+# re-failure within the same span of its recovery continues the episode, so a flapping unit still alerts once.
 UNIT_EPISODE = timedelta(minutes=15)
 
 
@@ -113,8 +113,19 @@ class Cards:
         finally:
             db.close()
 
+    def urgent_groups(self):
+        """An optional exact allowlist; existing boxes keep their configured behavior."""
+        path = self.state / 'box.toml'
+        if not path.exists():
+            return None
+        return tomllib.loads(path.read_text()).get('notifications', {}).get('urgent_groups')
+
     def ingest(self, payload, grace=300):
         p = validate(payload)
+        groups = self.urgent_groups()
+        quiet_policy = groups is not None and p['group'] not in groups
+        if quiet_policy:
+            p.update(level='normal', peek=False)
         at = now()
         started = datetime.now(timezone.utc)
         due = (started + timedelta(seconds=grace)).isoformat()
@@ -154,13 +165,14 @@ class Cards:
                     episode_at, slack_ts, paged_at = old['episode_at'] or old['first_at'], old['slack_ts'], old['paged_at']
                     slack_channel = old['slack_channel']
                     if reopened:
-                        # A new occurrence: alert again and offer the run action again.
-                        sent_at, attempts, next_at, ran = None, 0, due if level == 'urgent' else None, (None,)*3
+                        # A new occurrence: offer the run action again. Quiet unit repairs still go to Slack.
+                        deliver = level == 'urgent' or unit and quiet_policy
+                        sent_at, attempts, next_at, ran = None, 0, due if deliver else None, (None,)*3
                         if old['resolved_at'] and datetime.fromisoformat(old['resolved_at']) >= started - window:
                             # The same episode: it pages once its first failure is old enough, and an
                             # already-sent message is edited back to red instead of posting again.
-                            next_at = (datetime.fromisoformat(episode_at) + window).isoformat() if level == 'urgent' else None
-                            if level == 'normal':
+                            next_at = (datetime.fromisoformat(episode_at) + window).isoformat() if deliver else None
+                            if not deliver:
                                 next_at = None
                             elif old['slack_ts']:
                                 next_at = at
@@ -171,17 +183,39 @@ class Cards:
                             slack_channel = None
                     else:
                         sent_at, attempts, ran = old['sent_at'], old['send_attempts'], (old['ran_at'],old['ran_input'],old['ran_window'])
-                        next_at = None if level == 'normal' else due if old['level'] == 'normal' and not old['sent_at'] else old['send_next_at']
+                        next_at = old['send_next_at'] if unit and quiet_policy else None if level == 'normal' else due if old['level'] == 'normal' and not old['sent_at'] else old['send_next_at']
+                    read_at = None if changed else old['read_at']
+                    if unit and quiet_policy:
+                        # Owner interruptions and bot repairs have independent clocks.
+                        changed = False
+                        read_at = old['read_at'] or at
+                        if not sent_at and next_at is None and not paged_at:
+                            next_at = (datetime.fromisoformat(episode_at) + UNIT_EPISODE).isoformat()
+                    elif unit:
+                        # A unit alerts once per episode: when systemd gives up (peek), or when it
+                        # still fails UNIT_EPISODE after the episode began. Other attempts only count.
+                        alerted = paged_at is not None or old['peek_at'] is not None and old['peek_at'] >= episode_at
+                        changed = not alerted and (p.get('peek', False)
+                                                   or started - datetime.fromisoformat(episode_at) >= UNIT_EPISODE)
+                        read_at = None if changed else old['read_at'] if alerted else old['read_at'] or at
+                        if changed:
+                            # The one alert also goes to Slack, as a repair request when one is configured.
+                            sent_at, attempts, next_at = None, 0, at
+                        elif level == 'normal' and episode_at == (old['episode_at'] or old['first_at']):
+                            # A later attempt in the same episode leaves its request's retry or edit as scheduled.
+                            sent_at, attempts, next_at = old['sent_at'], old['send_attempts'], old['send_next_at']
                     db.execute('''UPDATE cards SET count=count+1,last_at=?,level=?,title=?,body=?,link=?,run=?,
-                       peek_at=?,peek=MAX(peek,?),detail=COALESCE(?,detail),read_at=?,send_next_at=?,
+                       peek_at=?,peek=?,detail=COALESCE(?,detail),read_at=?,send_next_at=?,
                        archived_at=NULL,resolved_at=NULL,sent_at=?,send_attempts=?,
                        ran_at=?,ran_input=?,ran_window=?,episode_at=?,slack_ts=?,paged_at=?,slack_channel=? WHERE card_id=?''',
-                       (at,level,p['title'],body,p.get('link'),run,at if changed else old['peek_at'],p.get('peek',False),p.get('detail'),None if changed else old['read_at'],next_at,sent_at,attempts,*ran,episode_at,slack_ts,paged_at,slack_channel,old['card_id']))
+                       (at,level,p['title'],body,p.get('link'),run,None if quiet_policy else at if changed else old['peek_at'],False if quiet_policy else bool(old['peek']) or (changed if unit else p.get('peek',False)),p.get('detail'),read_at,next_at,sent_at,attempts,*ran,episode_at,slack_ts,paged_at,slack_channel,old['card_id']))
                     status = 'reopened' if reopened else 'coalesced'
                 else:
-                    db.execute('''INSERT INTO cards(card_id,"group",source,level,title,body,link,run,peek,detail,count,created_at,first_at,last_at,send_next_at,peek_at,episode_at)
-                      VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)''',
-                      (p['id'],p['group'],p['source'],p['level'],p['title'],p.get('body',''),p.get('link'),run,p.get('peek',False),p.get('detail'),p.get('created_at',at),at,at,due if p['level']=='urgent' else None,at,at))
+                    quiet = unit and not p.get('peek', False)  # a unit's first failure is born read
+                    db.execute('''INSERT INTO cards(card_id,"group",source,level,title,body,link,run,peek,detail,count,created_at,first_at,last_at,send_next_at,peek_at,episode_at,read_at)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)''',
+                      (p['id'],p['group'],p['source'],p['level'],p['title'],p.get('body',''),p.get('link'),run,p.get('peek',False),p.get('detail'),p.get('created_at',at),at,at,due if p['level']=='urgent' or unit and quiet_policy else at if unit and not quiet else None,
+                       None if quiet else at,at,at if quiet else None))
                     status = 'inserted'
             db.execute('INSERT INTO receipts VALUES(?,?,?)',(p['id'],at,json.dumps(p)))
         return status
@@ -190,6 +224,10 @@ class Cards:
         result = dict(row)
         result.update(id=result['card_id'],peek=bool(result['peek']),archived=bool(result['archived_at']))
         result['run'] = json.loads(result['run']) if result['run'] else None
+        groups = self.urgent_groups()
+        if groups is not None and result['group'] not in groups:
+            result.update(level='normal', peek=False, peek_at=None)
+            result['read_at'] = result['read_at'] or result['last_at']
         return result
 
     def feed(self, scope='active'):

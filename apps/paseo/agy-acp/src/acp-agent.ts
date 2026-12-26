@@ -2,7 +2,7 @@ import * as acp from '@agentclientprotocol/sdk';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
-import { appendFile, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -238,8 +238,8 @@ export interface ModelFamily {
   efforts: Effort[];
 }
 
-// Groups `agy models` entries ("gemini-3.8-flash-high", ...) by family
-// ("gemini-3.8-flash") so the picker shows one model with an effort selector
+// Groups `agy models` entries ("gemini-4-hydrogen-high", ...) by family
+// ("gemini-4-hydrogen") so the picker shows one model with an effort selector
 // instead of one row per effort variant.
 export function groupModels(list: ModelEntry[]): Map<string, ModelFamily> {
   const families = new Map<string, ModelFamily>();
@@ -551,9 +551,10 @@ export class AntigravityAcpAgent {
     return state;
   }
 
-  // `agy models` lists one id per model and effort (gemini-3.8-flash-high …).
+  // `agy models` lists one id per model and effort (gemini-4-hydrogen-high …).
   // Those ids are the model choices; effort is the same choice seen per family.
   private getModelCatalog(): Promise<{ list: ModelEntry[]; families: Map<string, ModelFamily> }> {
+    // Share simultaneous reads. Each later session reads the provider's current list.
     this.modelFamiliesPromise ??= execFileAsync(this.options.binaryPath, ['models'], {
       timeout: MODEL_LIST_TIMEOUT_MS,
     })
@@ -569,11 +570,9 @@ export class AntigravityAcpAgent {
         return { list, families: groupModels(list) };
       })
       .catch((err) => {
-        // A failed query is not a catalog. Keep it retryable instead of
-        // advertising fabricated models for the lifetime of this process.
-        this.modelFamiliesPromise = null;
         throw new acp.RequestError(-32603, `Could not list agy models; retry the provider refresh: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      })
+      .finally(() => { this.modelFamiliesPromise = null; });
     return this.modelFamiliesPromise;
   }
 
@@ -582,12 +581,16 @@ export class AntigravityAcpAgent {
   // session/load after an adapter restart finds the same conversation.
   private async openSession({ cwd, sessionId }: { cwd: string; sessionId?: string }): Promise<SessionState> {
     const { list: models, families } = await this.getModelCatalog();
-    const defaultFamily = families.has('gemini-3.8-flash') ? 'gemini-3.8-flash' : families.keys().next().value;
-    const configured = parseModelId(this.options.defaultModel ?? defaultFamily);
-    if (!families.has(configured.family as string)) {
+    const defaultFamily = families.has('gemini-4-hydrogen') ? 'gemini-4-hydrogen' : families.keys().next().value;
+    const meta = sessionId ? await this.readMeta(sessionId) : null;
+    const previous = sessionId ? this.sessions.get(sessionId) : undefined;
+    const savedId = previous ? this.currentModelId(previous) : meta?.model;
+    const selected = models.some(([id]) => id === savedId)
+      ? parseModelId(savedId)
+      : parseModelId(this.options.defaultModel ?? defaultFamily);
+    if (!families.has(selected.family as string)) {
       throw new acp.RequestError(-32602, `Configured agy model is not in the live catalog: ${String(this.options.defaultModel)}`);
     }
-    const meta = sessionId ? await this.readMeta(sessionId) : null;
     // Safe by default: a session opened with no explicit opt-in (e.g. a
     // child agent spawned by an unattended parent of another provider) starts
     // readOnly, not bypassPermissions. Only an explicit `true` unlocks bypass.
@@ -601,8 +604,8 @@ export class AntigravityAcpAgent {
       cwd,
       models,
       families,
-      family: configured.family,
-      effort: configured.effort ?? this.options.defaultEffort ?? 'medium',
+      family: selected.family,
+      effort: selected.effort ?? this.options.defaultEffort ?? 'medium',
       modeId: defaultMode,
       notice: null,
       pendingText: '',
@@ -690,7 +693,7 @@ export class AntigravityAcpAgent {
         category: 'model',
         type: 'select',
         // One row per family; the effort lives only in the thinking selector,
-        // otherwise the picker shows "Gemini 3.8 Flash (High)" next to "Medium".
+        // otherwise the picker shows "Gemini 4 Hydrogen (High)" next to "Medium".
         currentValue: state.family,
         options: [...state.families.values()].map(({ id, name }) => ({ value: id, name })),
       } as unknown as acp.SessionConfigOption,
@@ -714,7 +717,7 @@ export class AntigravityAcpAgent {
 
   private async applyConfigOption(state: SessionState, configId: string, value: unknown): Promise<void> {
     if (configId === 'model') {
-      // An agy model id ("gemini-3.8-flash-high") or a family ("gemini-3.8-flash").
+      // An agy model id ("gemini-4-hydrogen-high") or a family ("gemini-4-hydrogen").
       const known = state.models.some(([id]) => id === value);
       const parsed = known ? parseModelId(value as string) : { family: String(value), effort: undefined };
       if (!known && !state.families.has(parsed.family as string)) {
@@ -736,6 +739,7 @@ export class AntigravityAcpAgent {
       throw new acp.RequestError(-32602, `Unsupported session config option: ${configId}`);
     }
     state.agy.reconfigure(this.launchOptions(state));
+    await this.persistMeta(state);
   }
 
   private applyMode(state: SessionState, modeId: string): void {
@@ -935,7 +939,7 @@ export class AntigravityAcpAgent {
     return path.join(this.stateDir, `${sessionId}.jsonl`);
   }
 
-  private async readMeta(sessionId: string): Promise<{ conversationId: string; cwd: string } | null> {
+  private async readMeta(sessionId: string): Promise<{ conversationId: string; cwd: string; model?: string } | null> {
     try {
       return JSON.parse(await readFile(path.join(this.stateDir, `${sessionId}.meta.json`), 'utf8'));
     } catch {
@@ -943,18 +947,17 @@ export class AntigravityAcpAgent {
     }
   }
 
-  // Only needed when the ACP session id is not agy's conversation id (a
-  // resumed session whose conversation agy no longer had).
   private async persistMeta(state: SessionState): Promise<void> {
-    if (state.agy.getConversationId() === state.sessionId) {
-      return;
-    }
     await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
-    await writeFile(
-      path.join(this.stateDir, `${state.sessionId}.meta.json`),
-      `${JSON.stringify({ conversationId: state.agy.getConversationId(), cwd: state.cwd })}\n`,
-      { mode: 0o600 }
-    );
+    const destination = path.join(this.stateDir, `${state.sessionId}.meta.json`);
+    const staged = `${destination}.${randomUUID()}`;
+    const meta = { conversationId: state.agy.getConversationId(), cwd: state.cwd, model: this.currentModelId(state) };
+    try {
+      await writeFile(staged, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
+      await rename(staged, destination);
+    } finally {
+      await rm(staged, { force: true });
+    }
   }
 
   // The transcript holds what this adapter showed the client, so session/load

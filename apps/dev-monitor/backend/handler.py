@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import secrets
 import sys
+import tomllib
 import urllib.error
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cards import Cards
@@ -34,8 +35,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def authorized(self):
+        caller = self.headers.get('Tailscale-User-Login', '')
+        if not caller:
+            return False
         owner = os.environ.get('STATIONDESK_OWNER')
-        return bool(owner) and self.headers.get('Tailscale-User-Login') == owner
+        if owner and caller == owner:
+            return True
+        root = os.environ.get('STATIONDESK_ROOT', '')
+        if root:
+            box = Path(root) / 'state/box.toml'
+            try:
+                if box.is_file():
+                    raw = tomllib.loads(box.read_text()).get('owners') or []
+                    if isinstance(raw, list) and caller in [item.strip() for item in raw if isinstance(item, str)]:
+                        return True
+            except (OSError, ValueError):
+                pass
+        return False
 
     def same_origin(self):
         # Serve terminates TLS before nginx; the engine supplies its public FQDN.
@@ -78,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
                 unit = query.get('unit', ['stationdesk-dev-monitor'])[0]
                 return self.reply(200, dict(unit=unit, lines=observe.recent_logs(unit, int(query.get('n', ['10'])[0]))))
             if route.path == '/accounts/status.json':
-                return self.reply(200, accounts.status(root))
+                return self.reply(200, accounts.status(root, session_scope=parse_qs(route.query).get('scope') == ['session']))
             if route.path in ('/health', '/api/health'):
                 return self.reply(200, {'ok': True})
             if route.path in ('/api/owner/messages/preview', '/api/owner/preview'):

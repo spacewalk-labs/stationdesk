@@ -58,6 +58,17 @@ def link_rule(path, facts):
     path.symlink_to(facts)
 
 
+def agy_rule(path, facts):
+    # agy drops a rule file without a trigger; always_on loads it every turn.
+    rule = facts.with_name('box-facts.agy.md')
+    text = b'---\ntrigger: always_on\n---\n' + facts.read_bytes()
+    if not rule.exists() or rule.read_bytes() != text:
+        rule.write_bytes(text)
+    if path.is_symlink() and path.resolve() == facts:
+        path.unlink()  # the earlier untriggered link
+    link_rule(path, rule)
+
+
 def codex_facts(path, facts):
     # Follow a user's existing symlink instead of replacing the link itself.
     path = path.resolve()
@@ -87,7 +98,7 @@ def configure(root, home=None):
         lambda: link_rule(home / '.claude/rules/stationdesk.md', facts),
         lambda: codex_facts(home / '.codex/AGENTS.md', facts),
         lambda: append_array(config, 'instructions', str(facts)),
-        lambda: link_rule(home / '.gemini/config/rules/stationdesk.md', facts),
+        lambda: agy_rule(home / '.gemini/config/rules/stationdesk.md', facts),
         lambda: append_array(home / '.gemini/config/skills.json', 'entries',
                              {'path': str(home / '.claude/skills'), 'include_only': ['share-docs']}),
     )

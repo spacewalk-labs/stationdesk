@@ -291,3 +291,70 @@ class StoreBrowserTests(unittest.TestCase):
                     self.assertEqual([], errors)
                     page.close()
             browser.close()
+
+    def test_installed_background_app_offers_remove_in_store(self):
+        source = (Path(__file__).parents[1] / 'hub/web/index.html').read_text()
+        modal = source[source.index('<div class="store-modal"'):source.index('<main>')]
+        script = source.split('<script>\n// Owner app store', 1)[1].split('</script>', 1)[0]
+        styles = '\n'.join(re.findall(r'<style[^>]*>(.*?)</style>', source, re.S))
+        tokens = (Path(__file__).parents[1] / 'hub/web/assets/stationdesk-tokens.css').read_text()
+        document = ('<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>' + tokens + styles + '</style><button id="store-open"><span id="store-badge"></span></button>'
+                    + modal + '<script>' + (Path(__file__).parents[1] / 'hub/web/assets/i18n.js').read_text() + '</script><script>async function j(){return {email:"owner@example.test"}};'
+                    'function stationdeskWhen(){return ""};function stationdeskIconNode(){return document.createElement("span")};'
+                    'window.stationdeskRefreshHubTiles=async()=>true;</script><script>// Owner app store' + script + '</script>')
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--no-sandbox'])
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    page = browser.new_page(viewport={'width': width, 'height': 900})
+                    errors, mutations = [], []
+                    page.on('pageerror', lambda error: errors.append(str(error)))
+                    state = {'worker': 'installed', 'stale': 'update'}
+
+                    def route(request):
+                        url = request.request.url
+                        if url == 'https://station.test/':
+                            return request.fulfill(body=document, content_type='text/html')
+                        if '/updates/run' in url:
+                            run_id = url.split('run_id=', 1)[1]
+                            state[run_id] = 'install'
+                            return request.fulfill(body=json.dumps({'run': {'status': 'done'}}), content_type='application/json')
+                        if request.request.method == 'POST':
+                            path = url.removeprefix('https://station.test')
+                            mutations.append(path)
+                            target = 'stale' if '/stale/' in path else 'worker'
+                            return request.fulfill(body=json.dumps({'ok': True, 'run_id': target}), content_type='application/json')
+                        return request.fulfill(body=json.dumps({'company_enabled': True, 'rows': [
+                            {'id': 'stale', 'name': 'Stale worker', 'origin': 'company', 'kind': 'app', 'state': state['stale'], 'background': True},
+                            {'id': 'worker', 'name': 'Worker', 'origin': 'company', 'kind': 'app', 'state': state['worker'], 'background': True},
+                            {'id': 'viewer', 'name': 'Viewer', 'origin': 'company', 'kind': 'app', 'state': 'installed', 'background': False},
+                        ]}), content_type='application/json')
+
+                    page.route('**/*', route)
+                    page.goto('https://station.test/')
+                    page.locator('#store-open').click()
+                    page.locator('#store-tab-company').click()
+                    viewer_btn = page.locator('[data-store-row=viewer] .store-action')
+                    self.assertTrue(viewer_btn.is_disabled())
+                    self.assertEqual('Installed', viewer_btn.inner_text())
+
+                    stale_row = page.locator('[data-store-row=stale]')
+                    stale_update = stale_row.get_by_role('button', name='Update', exact=True)
+                    stale_remove = stale_row.get_by_role('button', name='Remove', exact=True)
+                    self.assertTrue(stale_update.is_enabled())
+                    self.assertTrue(stale_remove.is_enabled())
+                    self.assertLessEqual(stale_remove.bounding_box()['x'] + stale_remove.bounding_box()['width'], width)
+                    stale_remove.click()
+                    stale_row.get_by_role('button', name='Install', exact=True).wait_for()
+
+                    worker_row = page.locator('[data-store-row=worker]')
+                    remove_btn = worker_row.get_by_role('button', name='Remove', exact=True)
+                    self.assertEqual('Remove from this box.', remove_btn.get_attribute('title'))
+                    remove_btn.click()
+                    worker_row.get_by_role('button', name='Install', exact=True).wait_for()
+                    self.assertEqual([
+                        '/monitor/api/owner/apps/stale/remove',
+                        '/monitor/api/owner/apps/worker/remove'], mutations)
+                    self.assertEqual([], errors)
+                    page.close()
+            browser.close()

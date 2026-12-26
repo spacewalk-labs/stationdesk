@@ -112,6 +112,26 @@ they do not report a new test run on the reader's installation.
   fast mode stay off until someone runs them. A manifest pruned by the previous
   version (sentinel present, entry absent) still gains the addition.
 
+- **`claude-live-models.mjs`** (+ `.test.mjs`) — the Claude picker follows
+  Anthropic's `GET /v1/models` the way the Codex picker follows `model/list`.
+  A model newer than every manifest entry of its line (fable, opus, sonnet, haiku)
+  is added on top with the effort levels and context window the API reports (thinking
+  options from the manifest's own `buildThinkingOptions`, which the `manifest` mode
+  exports), so a
+  release such as Fable 5.2 appears without editing `ADD_BLOCKS`. Ids the manifest
+  pruned stay pruned; a discovered model never becomes the default. The only
+  credential is Claude Code's claude.ai login in `.credentials.json`;
+  `ANTHROPIC_API_KEY` is never read, because it may belong to a compatible endpoint
+  (`ANTHROPIC_BASE_URL`). No login, or offline (5 s timeout), the picker is the
+  manifest alone.
+
+- **`claude-runtime-model-minor.mjs`** (+ `.test.mjs`) — `normalizeClaudeRuntimeModelId`
+  tried an unanchored `claude-<line>-<major>` match before `<major>-<minor>`, so
+  `claude-fable-5-2` and `anthropic/claude-fable-5-1` both became `claude-fable-5`, and
+  that value is stored as the session's model on SDK init. A minor (1-2 digits, so a
+  Bedrock date stays a major-only id) now resolves as major-minor only; an unknown
+  major-minor id returns null, which callers already read as "keep the raw id".
+
 - **`opencode-grok-defaults.mjs`** (+ `opencode-grok-defaults.patch`, the reference copy)
   — OpenCode's catalog order treats the first variant key as the thinking default
   (`low`) and lists models in provider-catalog order, not StationDesk's preference. The

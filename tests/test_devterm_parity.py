@@ -71,6 +71,18 @@ class TerminalParityTests(unittest.TestCase):
         self.assertEqual(403, self.request('/tab-prefs', {}, 'POST',
                                          extra={'Origin': 'https://elsewhere.test'})[0])
 
+    def test_co_owner_follows_box_toml_live(self):
+        state = self.root / 'state'
+        state.mkdir()
+        box = state / 'box.toml'
+        box.write_text('owners = ["owner@example.test", "co@example.test"]\n')
+        with patch.dict(os.environ, {'STATIONDESK_ROOT': str(self.root)}):
+            self.assertEqual(200, self.request('/tab-prefs', extra={'Tailscale-User-Login': 'co@example.test'})[0])
+            self.assertEqual(403, self.request('/tab-prefs', extra={'Tailscale-User-Login': 'stranger@example.test'})[0])
+            box.write_text('owners = ["owner@example.test", "next@example.test"]\n')
+            self.assertEqual(403, self.request('/tab-prefs', extra={'Tailscale-User-Login': 'co@example.test'})[0])
+            self.assertEqual(200, self.request('/tab-prefs', extra={'Tailscale-User-Login': 'next@example.test'})[0])
+
     def test_upload_cleanup_preserves_user_files_and_symlinks(self):
         uploads = self.root / 'uploads'
         uploads.mkdir()

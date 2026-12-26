@@ -1864,23 +1864,46 @@ if (("standalone" in navigator) && navigator.standalone) {
     target.appendChild(el);
   }
 
-  // What pressing this row's one button does. Derived from `state` and nothing
-  // else — no client-side re-judging of what is installed, which is what let the
-  // old sheet and its detail disagree.
-  function actionFor(row) {
+  // What pressing a row's buttons does. Derived from `state` and `background` —
+  // a background app has no home tile (and no long-press ×), so Remove stays
+  // available in both `installed` and `update` states.
+  function actionsFor(row) {
     if (row.kind === "link") {
-      if (row.origin === "company") return { action: row.state === "install" ? "install" : "remove", primary: false };
-      return row.state === "install" ? { action: "place-link", primary: false } : null;
+      if (row.origin === "company") return [{ action: row.state === "install" ? "install" : "remove", primary: false }];
+      return row.state === "install" ? [{ action: "place-link", primary: false }] : [];
     }
     // The platform is a row, but it is not an app id: `action: "app"` with
     // id "platform" is refused as not-pending, so the two must be told apart.
     if (row.state === "update") {
-      return row.kind === "platform"
-        ? { action: "platform", primary: true } : { action: "update", primary: true };
+      if (row.kind === "platform") return [{ action: "platform", primary: true }];
+      return row.background
+        ? [{ action: "update", primary: true }, { action: "remove", primary: false }]
+        : [{ action: "update", primary: true }];
     }
-    if (row.state !== "install") return null;
-    if (row.kind === "platform") return null;
-    return { action: "install", primary: true };
+    if (row.state === "installed" && row.background) return [{ action: "remove", primary: false }];
+    if (row.state !== "install" || row.kind === "platform") return [];
+    return [{ action: "install", primary: true }];
+  }
+
+  function actionButton(row, spec) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "store-action" + (spec && spec.primary ? " store-action-primary" : "");
+    button.textContent = row.origin === "company" && row.kind === "link"
+      ? (row.state === "install" ? StationDeskI18n.t("Show on home", "홈 표시") : StationDeskI18n.t("Remove from home", "홈 해제"))
+      : (spec && spec.action === "remove" ? StationDeskI18n.t("Remove", "제거")
+         : spec && (spec.action === "update" || spec.action === "platform") ? STATE_LABEL.update
+         : STATE_LABEL[row.state] || row.state);
+    button.disabled = !spec;
+    if (spec) {
+      button.dataset.storeAction = spec.action;
+      button.dataset.appId = row.id;
+      if (spec.action === "place-link") button.title = StationDeskI18n.t("Add to home", "홈 화면에 놓기");
+      else if (spec.action === "remove" && row.kind === "app") button.title = StationDeskI18n.t("Remove from this box.", "이 박스에서 제거합니다.");
+    } else if (row.state === "installed") {
+      button.title = StationDeskI18n.t("Already on this box.", "이미 이 박스에 있습니다.");
+    }
+    return button;
   }
 
   function rowNode(row) {
@@ -1902,20 +1925,15 @@ if (("standalone" in navigator) && navigator.standalone) {
     if (rowMessages.has(row.id)) text.appendChild(rowMessageNode(rowMessages.get(row.id)));
     wrap.appendChild(text);
 
-    const spec = actionFor(row);
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "store-action" + (spec && spec.primary ? " store-action-primary" : "");
-    button.textContent = row.origin === "company" && row.kind === "link" ? (row.state === "install" ? StationDeskI18n.t("Show on home", "홈 표시") : StationDeskI18n.t("Remove from home", "홈 해제")) : STATE_LABEL[row.state] || row.state;
-    button.disabled = !spec;
-    if (spec) {
-      button.dataset.storeAction = spec.action;
-      button.dataset.appId = row.id;
-      if (!spec.primary) button.title = StationDeskI18n.t("Add to home", "홈 화면에 놓기");
-    } else if (row.state === "installed") {
-      button.title = StationDeskI18n.t("Already on this box.", "이미 이 박스에 있습니다.");
+    const specs = actionsFor(row);
+    if (specs.length <= 1) {
+      wrap.appendChild(actionButton(row, specs[0] || null));
+    } else {
+      const group = document.createElement("div");
+      group.className = "store-actions";
+      for (const spec of specs) group.appendChild(actionButton(row, spec));
+      wrap.appendChild(group);
     }
-    wrap.appendChild(button);
 
     // Where a row's origin, address and icon came from. Off the row until it is
     // asked for: hover on a pointer, a tap on a finger. A second pinned row closes
@@ -2151,7 +2169,9 @@ if (("standalone" in navigator) && navigator.standalone) {
       success: row && row.kind === "link" ? row.name + " — " + (action === "remove" ? StationDeskI18n.t("Removed from home.", "홈에서 뺐습니다.") : StationDeskI18n.t("Added to home.", "홈에 표시했습니다.")) : "",
       label: (row ? row.name : id) + " " + ({install: StationDeskI18n.t("Install", "설치"), update: StationDeskI18n.t("Update", "업데이트"), platform: StationDeskI18n.t("Update", "업데이트"), remove: StationDeskI18n.t("Remove", "제거")}[action] || action)};
     const notify = (text, bad) => setAlert(text, bad, runContext);
-    button.disabled = true;
+    const rowHost = button.closest(".store-row");
+    const rowButtons = rowHost ? Array.from(rowHost.querySelectorAll("button[data-store-action]")) : [button];
+    for (const item of rowButtons) item.disabled = true;
     notify(StationDeskI18n.t("Starting request…", "요청을 시작합니다…"), false);
     const path = action === "platform" || action === "update"
       ? "/monitor/api/owner/updates/execute"
@@ -2163,13 +2183,14 @@ if (("standalone" in navigator) && navigator.standalone) {
     try {
       response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     } catch (_) {
+      for (const item of rowButtons) item.disabled = false;
       notify(StationDeskI18n.t("Connection lost. Could not confirm the request result.", "응답이 끊겨 요청 결과를 확인하지 못했습니다."), false);
       notify(StationDeskI18n.t("Could not confirm the request result.", "요청 결과를 확인하지 못했습니다."), true);
       return;
     }
     let value = null; try { value = await response.json(); } catch (_) {}
     if (!response.ok) {
-      button.disabled = false;
+      for (const item of rowButtons) item.disabled = false;
       const messages = { app_not_installed: StationDeskI18n.t("This app is not installed.", "설치되지 않은 앱입니다."),
         bad_app_id: StationDeskI18n.t("App name not recognized.", "앱 이름을 알아보지 못했습니다."),
         // Measured against the handlers, not guessed: stationdesk-dev-monitor.py answers
@@ -2420,6 +2441,6 @@ if (("standalone" in navigator) && navigator.standalone) {
 })();
 </script>
 
-<script src="/assets/porthole.js" defer></script>
+<script src="/assets/porthole.js?v=2" defer></script>
 </body>
 </html>

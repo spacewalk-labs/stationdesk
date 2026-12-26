@@ -181,7 +181,7 @@
   .live { display: flex; align-items: center; gap: 8px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: oklch(62% .17 150); flex: none; }
   .urlbox { display: flex; gap: 6px; }
-  .urlbox input, .pb input[type="password"], .pb select { font: inherit; font-size: .82rem; padding: 6px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  .urlbox input, .pb .pw-masked, .pb select { font: inherit; font-size: .82rem; padding: 6px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
   .urlbox input { flex: 1; min-width: 0; }
   .orow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .tg { width: 36px; height: 21px; border-radius: 999px; background: var(--line); position: relative; flex: none; border: 0; padding: 0; cursor: pointer; }
@@ -213,10 +213,11 @@
   .modal .kv { font-size: 0.88rem; margin: 0.4rem 0; }
   .modal .kv .klabel { color: var(--muted); display: inline-block; min-width: 72px; }
   .modal .kv code { background: var(--hover); padding: 2px 6px; border-radius: 6px; word-break: break-all; }
-  .modal select, .modal input[type="password"] {
+  .modal select, .modal .pw-masked {
     display: block; margin-top: 0.4rem; background: var(--bg); border: 1px solid var(--line);
     color: var(--text); padding: 7px 11px; border-radius: 10px; font: inherit; font-size: 0.9rem;
   }
+  .pw-masked { -webkit-text-security: disc; }
   .warn-box {
     background: var(--info-bg); border-left: 3px solid var(--accent);
     padding: 0.7rem 0.9rem; margin: 0.75rem 0; font-size: 0.85rem; border-radius: 0 8px 8px 0;
@@ -486,7 +487,7 @@
       </select>
     </label>
     <label class="field" id="pub-password-field" hidden>Password
-      <input id="pub-password" type="password" autocomplete="new-password">
+      <input id="pub-password" type="text" class="pw-masked" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">
     </label>
     <div class="exp" id="pub-gated-note" hidden></div>
     <div class="warn-box" id="pub-bundle-field" hidden>
@@ -800,7 +801,8 @@ function rowHTML(it) {
           + '<button class="btn sm" data-act="delete-cancel" data-name="' + esc(it.name) + '">Cancel</button></span>';
   } else {
     // Without a confirmed public list there is nothing safe to show in the popover.
-    if (state.publicEnabled && it.type === "html") {
+    // A published folder keeps its management button; new folder shares start from ?share=<folder>.
+    if (state.publicEnabled && (it.type === "html" || (it.isDir && pub))) {
       acts += '<button class="btn sm" data-act="share" data-name="' + esc(it.name) + '">' + (pub && !pub.expired ? "Shared" : "Share") + "</button>";
     }
     if (docURL || it.isLink || (!it.isDir && !it.isLink)) {
@@ -1463,11 +1465,9 @@ function openPubModal(name, requestedMode, ttlHours) {
   $("#pub-ttl").value = String(ttlHours || 336);
   $("#pub-mode").disabled = false;
   var gatedOption = $("#pub-mode").querySelector('option[value="gated"]');
-  var gatedUnavailable = state.publicMode !== "local" || !state.gatedEnabled;
-  var gatedReason = state.publicMode !== "local"
-    ? "Remote ingest does not enforce password gates; gated publishing is local-only."
-    : (state.gatedReason || "Gated publishing is unavailable.");
-  // Remote ingest rejects gated requests, so explain and disable the unsupported choice up front.
+  var gatedUnavailable = !state.gatedEnabled;
+  var gatedReason = state.gatedReason || "Gated publishing is unavailable.";
+  // The configured target's capability decides whether the password choice is available.
   gatedOption.disabled = gatedUnavailable;
   gatedOption.title = gatedUnavailable ? gatedReason : "";
   var gatedNote = $("#pub-gated-note");
@@ -1576,6 +1576,17 @@ function popCurrent(pub) { return pub && !pub.expired ? (pub.mode === "gated" ? 
 function remainingHours(pub) { return pub ? Math.max(1, Math.ceil((pub.expiry - Math.floor(Date.now() / 1000)) / 3600)) : 336; }
 function hostOf(url) { return String(url || "").replace(/^https?:\/\//, "").replace(/\/.*$/, ""); }
 
+function openShareDeepLink(search) {
+  var params = new URLSearchParams(search);
+  if (!params.has("share")) return Promise.resolve();
+  var name = params.get("share");
+  if (!name) { toast("Share path not found"); return Promise.resolve(); }
+  return apiGet("/publish/api/share-target?name=" + encodeURIComponent(name)).then(function (d) {
+    if (!d.ok) { toast(d.error || "Share path not found"); return; }
+    openPop("share", d.name, null);
+  }).catch(function (e) { toast("Cannot open share: " + e.message); });
+}
+
 function openPop(kind, name, btn) {
   if (pop && pop.kind === kind && pop.name === name) { closePop(); return; }
   pop = { kind: kind, name: name, draft: null, btn: btn };
@@ -1588,10 +1599,16 @@ function renderPop() {
   // A reload clears the public list for a moment; keep showing the last state instead of flashing "checking".
   if (pop && pop.kind === "share" && state.publicListState === "loading" && !el.hidden && el.dataset.for === pop.name) return;
   var btn = pop && $('[data-act="' + (pop.kind === "menu" ? "more" : "share") + '"][data-name="' + CSS.escape(pop.name) + '"]');
-  if (!pop || !btn) { closePop(); return; }
+  if (!pop || (!btn && pop.kind === "menu")) { closePop(); return; }
   el.className = pop.kind === "menu" ? "menu" : "";
   el.innerHTML = pop.kind === "menu" ? menuHTML(pop.name) : shareHTML(pop.name);
   el.hidden = false; el.dataset.for = pop.name;
+  el.style.position = btn ? "absolute" : "fixed";
+  if (!btn) {
+    el.style.top = Math.max(8, (window.innerHeight - el.offsetHeight) / 2) + "px";
+    el.style.left = Math.max(8, (document.documentElement.clientWidth - el.offsetWidth) / 2) + "px";
+    return;
+  }
   var r = btn.getBoundingClientRect();
   // Below the button, or above it when the page would run out under the popover.
   var below = r.bottom + 8 + el.offsetHeight <= window.innerHeight || r.top < el.offsetHeight + 16;
@@ -1615,16 +1632,15 @@ function shareHTML(name) {
     return '<div class="pb">' + head + '<div class="od">'
       + esc(state.publicListState === "loading" ? "Checking public status…" : "Public status unavailable: " + state.publicListError) + "</div></div>";
   }
-  var pwOff = state.publicMode !== "local" || !state.gatedEnabled;
-  var pwWhy = state.publicMode !== "local" ? "Remote ingest does not enforce password gates; gated publishing is local-only."
-    : (state.gatedReason || "Gated publishing is unavailable.");
+  var pwOff = !state.gatedEnabled;
+  var pwWhy = state.gatedReason || "Gated publishing is unavailable.";
   var seg = [["me", "Only me"], ["link", "Anyone with link"], ["pw", "Password"]].map(function (m) {
     return '<button data-pm="' + m[0] + '" class="' + (d === m[0] ? "on" : "") + '"'
       + (m[0] === "pw" && pwOff ? ' disabled title="' + esc(pwWhy) + '"' : "") + ">" + m[1] + "</button>";
   }).join("");
   var body = "";
   var pwField = '<div class="orow"><div>Password<div class="od">Only a hash is stored</div></div>'
-    + '<input type="password" id="pop-pw" autocomplete="new-password" style="width:150px"></div>';
+    + '<input type="text" id="pop-pw" class="pw-masked" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other" style="width:150px"></div>';
   var bundle = state.publicMode === "local" ? '<button class="linkbtn" data-pa="bundle">Include linked documents…</button>' : "";
   if (d === "me") {
     body = cur === "me"
@@ -1635,7 +1651,10 @@ function shareHTML(name) {
   } else if (d === cur) {
     var days = Math.ceil((pub.expiry - Math.floor(Date.now() / 1000)) / 86400);
     var it = state.items.find(function (x) { return x.name === name; });
-    var stale = !!(it && snapAt(pub) && it.mtime_epoch && it.mtime_epoch > snapAt(pub));
+    // A folder snapshot is a whole tree; its mtimes cannot tell additions, edits and deletions apart,
+    // so a folder always offers Update (send the folder as it is now to the same link).
+    var folder = name.indexOf("/") >= 0 || !!(it && it.isDir);
+    var stale = folder || !!(it && snapAt(pub) && it.mtime_epoch && it.mtime_epoch > snapAt(pub));
     body = '<div class="live"><span class="dot"></span><b>Live on the web</b>'
       + (snapAt(pub) ? '<span class="od">· snapshot ' + esc(relTime(snapAt(pub))) + "</span>" : "") + "</div>"
       + '<div class="urlbox"><input readonly value="' + esc(pub.url) + '" aria-label="link"><button class="btn sm primary" data-pa="copy">Copy</button></div>'
@@ -1650,7 +1669,8 @@ function shareHTML(name) {
         + (ix.available ? "" : " disabled") + "></button></div>";
     }
     if (stale) {
-      body += '<div class="warnline"><div class="orow"><span>Source changed after this snapshot</span><button class="btn sm" data-pa="publish">Update</button></div>'
+      body += '<div class="warnline"><div class="orow"><span>' + (folder ? "Send the folder as it is now to this link" : "Source changed after this snapshot")
+        + '</span><button class="btn sm" data-pa="publish">Update</button></div>'
         + (d === "pw" ? pwField : "") + "</div>";
     } else if (d === "pw") {
       body += '<div class="od">To change the password, enter a new one and press Update.</div>' + pwField
@@ -1760,8 +1780,8 @@ $$(".modal-bg").forEach(function (m) {
 });
 
 // ---- init ----
-load();
+load().then(function () { return openShareDeepLink(window.location.search); });
 </script>
-<script src="/assets/porthole.js" data-secret="0" defer></script>
+<script src="/assets/porthole.js?v=2" data-secret="0" defer></script>
 </body>
 </html>

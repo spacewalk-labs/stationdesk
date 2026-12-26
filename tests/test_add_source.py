@@ -1,6 +1,7 @@
 """External sources use real Git; service commands remain isolated fixtures."""
 from pathlib import Path
 import json
+import os
 import unittest
 import subprocess
 from unittest.mock import patch
@@ -96,6 +97,38 @@ class AddSourceTests(unittest.TestCase):
         self.assertEqual(0, self.engine.update('folder-app'))
         self.assertEqual('changed after install', (self.root / 'web/folder-app/index.html').read_text())
         self.assertEqual([], Hub(self.root).updates()['apps'])
+
+    def test_update_reinstalls_a_folder_app_from_its_ledger_not_a_same_named_folder_here(self):
+        folder = Path(self.temporary.name) / 'code/folder-app'
+        folder.parent.mkdir()
+        self.fixture('folder-app').rename(folder)
+        self.engine.add(str(folder))
+        (folder / 'web/index.html').write_text('changed')
+        decoy = Path(self.temporary.name) / 'home'
+        (decoy / 'folder-app').mkdir(parents=True)
+        cwd = Path.cwd()
+        os.chdir(decoy)
+        try:
+            self.assertEqual(0, self.engine.update())
+        finally:
+            os.chdir(cwd)
+        self.assertFalse(any(a[:2] == ['git', 'clone'] for a, _ in self.calls))
+        self.assertEqual('changed', (self.root / 'web/folder-app/index.html').read_text())
+        self.assertEqual(str(folder), self.engine.load()['apps']['folder-app']['origin'])
+
+    def test_adding_a_same_named_relative_folder_again_installs_its_new_apps(self):
+        home = Path(self.temporary.name) / 'home'
+        (home / 'notepad/apps').mkdir(parents=True)
+        self.fixture('notepad').rename(home / 'notepad/apps/notepad')
+        cwd = Path.cwd()
+        os.chdir(home)
+        try:
+            self.engine.add('notepad')
+            self.fixture('worktree-view').rename(home / 'notepad/apps/worktree-view')
+            self.engine.add('notepad')
+        finally:
+            os.chdir(cwd)
+        self.assertEqual({'notepad', 'worktree-view'}, set(self.engine.load()['apps']))
 
     def test_links_project_without_install_or_doctor_probes(self):
         self.engine.link_add('팀 위키', 'https://example.test/wiki')

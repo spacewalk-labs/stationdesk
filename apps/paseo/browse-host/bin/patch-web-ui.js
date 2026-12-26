@@ -9,7 +9,7 @@
 //   node bin/patch-web-ui.js <web-ui-dir> <companion-js-path>  # legacy --browse
 //
 // The always-on general group (CLI flag `--subagent-stream`, kept for callers that
-// predate it carrying more than one edit) applies SEVENTEEN edits every box wants: a
+// predate it carrying more than one edit) applies the edits every box wants: publish the locally focused account scope; a
 // visible provider-subagent panel subscribes to its parent agent's timeline; the
 // fresh-install font-size defaults move to 18 (ui) / 14 (code); the sidebar order
 // store points at the airlock ui-state backend so the order follows the owner across
@@ -122,6 +122,11 @@ const KNOWN_BUNDLE_SHAPES = [
     edits: ["sidebar-order-atomic-reconcile", "sidebar-order-stable-identity", "provider-subagent-visible-parent", "appearance-default-font-sizes", "sidebar-order-shared-storage", "sidebar-order-rehydrate-on-visibility", "tooltip-hover-none-is-compact", "project-actions-coarse-pointer", "workspace-hover-card-touch", "workspace-tab-close-touch", "workspace-menu-touch-slot", "workspace-menu-touch-trigger", "workspace-actions-coarse-pointer", "sidebar-tap-not-swallowed-on-web", "sidebar-order-workspace-list-complete", "sidebar-order-workspace-list-from-cache", "workspace-archive-request-timeout", "new-browser-gate-vo", "new-browser-gate-Wo", "browserpane-marker"] },
   // Browser launch visibility on the web, with both groups applied.
   {"sha": "83dd5b3f369dffdc85b64f25ff909f8580b7c89289b2d82d817fa305200c4e38", "edits": ["sidebar-order-atomic-reconcile", "sidebar-order-workspace-list-complete", "sidebar-order-workspace-list-from-cache", "sidebar-order-stable-identity", "provider-subagent-visible-parent", "appearance-default-font-sizes", "sidebar-order-shared-storage", "sidebar-order-rehydrate-on-visibility", "tooltip-hover-none-is-compact", "project-actions-coarse-pointer", "workspace-hover-card-touch", "workspace-tab-close-touch", "workspace-menu-touch-slot", "workspace-menu-touch-trigger", "workspace-actions-coarse-pointer", "sidebar-tap-not-swallowed-on-web", "workspace-archive-request-timeout", "browser-launch-visible", "browser-command-visible", "new-browser-gate-vo", "new-browser-gate-Wo", "browserpane-marker"]},
+  // Focused account scope, with and without the browser overlay.
+  { sha: "525815f98dcfab22b504152c071b31e29a3f0310aa1f910fbf4c6b1b7da5fc1e",
+    edits: ["stationdesk-focused-account", "sidebar-order-atomic-reconcile", "sidebar-order-workspace-list-complete", "sidebar-order-workspace-list-from-cache", "sidebar-order-stable-identity", "provider-subagent-visible-parent", "appearance-default-font-sizes", "sidebar-order-shared-storage", "sidebar-order-rehydrate-on-visibility", "tooltip-hover-none-is-compact", "project-actions-coarse-pointer", "workspace-hover-card-touch", "workspace-tab-close-touch", "workspace-menu-touch-slot", "workspace-menu-touch-trigger", "workspace-actions-coarse-pointer", "sidebar-tap-not-swallowed-on-web", "workspace-archive-request-timeout"] },
+  { sha: "829ff55b85529c2c5377a3fd8ad16a361ae5ac0afc75d9c9cfea4dd0119edc3f",
+    edits: ["stationdesk-focused-account", "sidebar-order-atomic-reconcile", "sidebar-order-workspace-list-complete", "sidebar-order-workspace-list-from-cache", "sidebar-order-stable-identity", "provider-subagent-visible-parent", "appearance-default-font-sizes", "sidebar-order-shared-storage", "sidebar-order-rehydrate-on-visibility", "tooltip-hover-none-is-compact", "project-actions-coarse-pointer", "workspace-hover-card-touch", "workspace-tab-close-touch", "workspace-menu-touch-slot", "workspace-menu-touch-trigger", "workspace-actions-coarse-pointer", "sidebar-tap-not-swallowed-on-web", "workspace-archive-request-timeout", "browser-launch-visible", "browser-command-visible", "new-browser-gate-vo", "new-browser-gate-Wo", "browserpane-marker"] },
 ];
 const PINNED_VERSION = "@getpaseo/cli@0.8.0 (index-1be98d8895969110732458bbaeac57b2)";
 
@@ -462,7 +467,46 @@ const SIDEBAR_REHYDRATE_REVISIONED_080 = SIDEBAR_REHYDRATE_REVISIONED.replace(
   "const e=()=>P.persist.rehydrate()",
 );
 const SIDEBAR_REHYDRATE_LEGACY = 'partialize:e=>({projectOrder:e.projectOrder,workspaceOrderByProject:e.workspaceOrderByProject}),version:1,migrate:j}));"undefined"!=typeof document&&document.addEventListener("visibilitychange",()=>{"visible"===document.visibilityState&&f.persist.rehydrate()})},3544,[3368,3273,3276]);';
+// The browser owns tab focus. Paseo has already resolved its provider and the
+// bootstrap connection's host; publish only the local focused agent's provider.
+function bindStationDeskAccountScope(sessionStore, runtime, connection, matches) {
+  let previous;
+  function publish() {
+    const host = connection && runtime.getHosts().find((row) => matches([row], connection));
+    const focused = Object.entries(sessionStore.getState().sessions)
+      .filter(([, session]) => session.focusedAgentId);
+    const [serverId, session] = focused.length === 1 ? focused[0] : [];
+    const id = session?.focusedAgentId;
+    const agent = host && host.serverId === serverId
+      ? session.agents.get(id) ?? session.agentDetails.get(id)
+      : null;
+    const provider = agent?.provider ?? null;
+    if (provider === previous) return;
+    previous = provider;
+    const data = document.documentElement.dataset;
+    if (provider) data.stationdeskAccountAgent = provider;
+    else delete data.stationdeskAccountAgent;
+    window.dispatchEvent(new Event("stationdesk:account-context-changed"));
+  }
+  sessionStore.subscribe(publish);
+  runtime.subscribeHostList(publish);
+  publish();
+}
+
+const STATIONDESK_ACCOUNT_SCOPE_ANCHOR = 'async bootstrapInitialConnectionHint(e){const t=(0,l.connectionFromListen)(e.listen);if(!t)return!1;const n="directTcp"===t.type?Object.assign({},t,{useTls:e.useTls??t.useTls??!1}):t;';
+const STATIONDESK_ACCOUNT_SCOPE_PATCH = {
+  name: "stationdesk-focused-account",
+  find: STATIONDESK_ACCOUNT_SCOPE_ANCHOR,
+  // Use the connection Paseo has already normalised for this bootstrap.
+  repl: `${STATIONDESK_ACCOUNT_SCOPE_ANCHOR.replace("const n=", "const n = ")}
+    if (!this.stationDeskAccountScopeBound) {
+      this.stationDeskAccountScopeBound = true;
+      (${bindStationDeskAccountScope.toString()})(E.useSessionStore,this,n,l.registryHasConnection);
+    }`,
+};
+
 const SUBAGENT_STREAM_PATCHES = [
+  STATIONDESK_ACCOUNT_SCOPE_PATCH,
   {
     // Persist placement history and migrated orders in ONE Zustand update, and let the
     // same write carry the shrink: the effect is the single place that knows both the
@@ -1146,6 +1190,7 @@ function main() {
 }
 
 module.exports = {
+  bindStationDeskAccountScope,
   BROWSE_PATCHES,
   KNOWN_BUNDLE_SHAPES,
   PINNED_SHA,

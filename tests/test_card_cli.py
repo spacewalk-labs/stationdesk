@@ -27,15 +27,22 @@ class CardCliTests(unittest.TestCase):
             self.assertTrue(card['peek'])
             self.assertEqual({'cwd': directory, 'prompt': 'Inspect files'}, card['run'])
             self.assertEqual([], list((spool / 'tmp').iterdir()))
-            for result in ('success', 'signal'):
+            fake = root / 'bin'
+            fake.mkdir()
+            for state in ('activating', 'failed'):
+                # The CLI reports native state; the central notification policy suppresses routine peeks.
+                (fake / 'systemctl').write_text(f"#!/bin/sh\nprintf 'Result=signal\\nActiveState={state}\\nInvocationID=\\n'\n")
+                (fake / 'systemctl').chmod(0o755)
                 subprocess.run([str(CLI), '--unit-result', 'stationdesk-example.service'],
-                               env=environment | {'SERVICE_RESULT': result}, check=True,
+                               env=environment | {'PATH': str(fake) + ':' + os.environ['PATH']}, check=True,
                                capture_output=True)
             cards = [json.loads(path.read_text()) for path in (spool / 'new').glob('*.json')]
-            self.assertEqual(2, len(cards))
-            failure = next(card for card in cards if card['source'] == 'systemd')
+            self.assertEqual(3, len(cards))
+            failures = [card for card in cards if card['source'] == 'systemd']
+            self.assertEqual([False, True], sorted(card['peek'] for card in failures))
+            failure = failures[0]
             self.assertEqual('unit:stationdesk-example.service', failure['group'])
-            self.assertEqual('urgent', failure['level'])
+            self.assertEqual('normal', failure['level'])
             self.assertEqual('systemd result: signal', failure['body'])
             subprocess.run([str(CLI), '--group', failure['group'], '--title', 'Recovered', '--resolves'],
                            env=environment, check=True, capture_output=True)
@@ -43,14 +50,25 @@ class CardCliTests(unittest.TestCase):
             recovery = next(card for card in cards if card.get('resolves'))
             self.assertEqual(failure['group'], recovery['resolves'])
 
+    def test_successful_stop_does_not_publish_a_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / 'bin'
+            fake.mkdir()
+            (fake / 'systemctl').write_text("#!/bin/sh\nprintf 'Result=success\\nActiveState=inactive\\nInvocationID=\\n'\n")
+            (fake / 'systemctl').chmod(0o755)
+            environment = os.environ | {'STATIONDESK_ROOT': directory, 'PATH': str(fake) + ':' + os.environ['PATH']}
+            subprocess.run([str(CLI), '--unit-result', 'u.service'], env=environment, check=True, capture_output=True)
+            self.assertFalse((Path(directory) / 'state/cards-spool/new').exists())
+
     def test_unit_failure_body_is_the_last_short_plain_journal_line(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = Path(directory) / 'bin'
             fake.mkdir()
             (fake / 'journalctl').write_text("#!/bin/sh\nprintf 'starting\\nboard unreachable: timeout\\n{\"json\":1}\\n'\n")
             (fake / 'journalctl').chmod(0o755)
-            environment = os.environ | {'STATIONDESK_ROOT': directory, 'SERVICE_RESULT': 'exit-code',
-                                        'INVOCATION_ID': 'abc', 'PATH': str(fake) + ':' + os.environ['PATH']}
+            (fake / 'systemctl').write_text("#!/bin/sh\nprintf 'Result=exit-code\\nActiveState=failed\\nInvocationID=abc\\n'\n")
+            (fake / 'systemctl').chmod(0o755)
+            environment = os.environ | {'STATIONDESK_ROOT': directory, 'PATH': str(fake) + ':' + os.environ['PATH']}
             subprocess.run([str(CLI), '--unit-result', 'u.service'], env=environment, check=True, capture_output=True)
             card = json.loads(next((Path(directory) / 'state/cards-spool/new').glob('*.json')).read_text())
             self.assertEqual('board unreachable: timeout', card['body'])

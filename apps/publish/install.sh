@@ -45,8 +45,10 @@ if chosen is None:
         os.remove(funnel_env)
     sys.exit(0)
 public = os.path.join(directory, 'public')
-for name in ('public', 'gated', 'htpasswd'):
-    os.makedirs(os.path.join(directory, name), exist_ok=True)
+for name, mode in (('public', 0o755), ('gated', 0o755), ('htpasswd', 0o700)):
+    target = os.path.join(directory, name)
+    os.makedirs(target, mode=mode, exist_ok=True)
+    os.chmod(target, mode)
 shutil.copyfile(template, os.path.join(directory, 'funnel.conf'))
 write(funnel_env, '\n'.join([
     'STATIONDESK_PUBLISH_PUBLIC_MODE=local',

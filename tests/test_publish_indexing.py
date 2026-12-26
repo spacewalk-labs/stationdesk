@@ -76,8 +76,7 @@ class IndexingTests(unittest.TestCase):
 
     def test_password_page_is_never_indexable(self):
         app = self.load()
-        if not app.gated_available():
-            self.skipTest('htpasswd not installed')
+        self.assertTrue(app.gated_available())
         slug = self.publish(app)
         app.public_set_indexed(slug, OWNER, True)
         self.publish(app, mode='gated', password='pw')
@@ -87,8 +86,12 @@ class IndexingTests(unittest.TestCase):
 
     def test_list_reports_snapshot_time_and_linked_documents(self):
         app = self.load()
+        (self.share / 'photo.jpg').write_bytes(b'\xff\xd8\xffIMG')
+        (self.share / 'doc.html').write_text('<html><head><title>Doc</title></head><body><img src="photo.jpg"></body></html>')
         slug = self.publish(app)
         first = self.listed(app, slug)
+        # Single-page snapshots with extracted image files are NOT multi-HTML bundles.
+        self.assertTrue((self.root / 'public' / slug / 'photo.jpg').is_file())
         self.assertFalse(first['bundled'])
         with patch.object(app.time, 'time', return_value=first['snapshot_at'] + 100):
             self.publish(app)

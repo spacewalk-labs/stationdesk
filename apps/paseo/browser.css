@@ -1,3 +1,10 @@
-/* Lift the bottom-right Porthole above Paseo's "Agent · N" chip (browse-host dock,
-   fixed right:16px bottom:16px), which it would otherwise cover at every width. */
+/* Leave the bottom-right composer and desktop browser dock clear of the Porthole. */
 :root { --stationdesk-porthole-bottom: 48px; }
+
+/* Hide the floating agent browser roster on touch devices so it neither
+   pushes the app down nor blocks the full-width mobile composer. */
+@media (pointer: coarse) {
+  #paseo-agent-dock {
+    display: none !important;
+  }
+}

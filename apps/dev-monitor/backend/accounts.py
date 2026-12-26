@@ -6,6 +6,7 @@ back only what the vendor asks for — no terminal, and nothing here stores a to
 """
 import concurrent.futures
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -76,7 +77,7 @@ def status_one(agent):
         return row
 
 
-def status(root):
+def status(root, *, session_scope=False):
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         rows = list(pool.map(status_one, COMMANDS))
     # Remember only agent IDs, never vendor output or credentials. Keep an ID after
@@ -95,10 +96,10 @@ def status(root):
                 os.replace(temporary, path)
             finally:
                 Path(temporary).unlink(missing_ok=True)
-    critical = any(row['id'] in known and row['logged_in'] is False for row in rows)
-    warning = any(row['id'] in known and row['logged_in'] is None for row in rows)
-    result = dict(agents=rows, needs_login=not known, known=sorted(known),
-                  status='critical' if critical else 'warning' if warning else 'ok')
+    notices = [dict(level='crit', kind='signed-out', agent=row['id'])
+               if row['logged_in'] is False else dict(level='warn', kind='unknown', agent=row['id'])
+               for row in rows if row['id'] in known and row['logged_in'] is not True]
+    result = dict(agents=rows, needs_login=not known, known=sorted(known))
     # An installed accounts app can supply its own panel, and the grade of the account
     # in use (a spent quota is as unusable as a signed-out CLI). Without it, the public
     # product keeps the vendor sign-in rows. App removal removes this web asset too.
@@ -110,31 +111,90 @@ def status(root):
     hook = hook if isinstance(hook, dict) else {}
     if isinstance(hook.get('account_panel'), str):
         result['account_panel'] = hook['account_panel']
-    alert = account_alert(hook.get('account_alert'))
-    if alert:
-        result['account_alert'] = alert
-        rank = ['ok', 'warning', 'critical']
-        level = {'warn': 'warning', 'crit': 'critical'}.get(alert['level'], 'ok')
-        result['status'] = max(result['status'], level, key=rank.index)
+    provider_notices, thresholds = account_alert(hook.get('account_alert'))
+    notices[:0] = provider_notices
+    notices.sort(key=lambda item: (item['level'] == 'crit', stops_provider(item)), reverse=True)
+    by_agent = {}
+    for candidate in notices:
+        if candidate.get('agent') in COMMANDS:
+            by_agent.setdefault(candidate['agent'], candidate)
+    if session_scope:
+        # Paseo resolves its focused provider locally. Old tabs that only understand
+        # a box verdict must not light the ring for a different session.
+        scoped = dict(notice=None, notices=by_agent)
+        if 'account_panel' in result:
+            scoped['account_panel'] = result['account_panel']
+        return scoped
+    notice = next((item for item in notices if stops_provider(item)), None)
+    result['notices'] = by_agent
+    result['notice'] = notice
+    result['status'] = {'warn': 'warning', 'crit': 'critical'}[notice['level']] if notice else 'ok'
+    legacy = legacy_alert(notice, thresholds)
+    if legacy:
+        result['account_alert'] = legacy
     return result
 
 
-ALERT_FIELDS = ('level', 'reason', 'use5h', 'use7d', 'reset5h', 'reset7d', 'rtDays', 'codexUse7d', 'codexReset7d',
-                'thresholds')
+SIGN_IN_KINDS = ('signed-out', 'sign-in-expiry', 'key-expired')
+
+
+def stops_provider(notice):
+    return notice['kind'] in SIGN_IN_KINDS or notice.get('exhausted') is True
+
+
+def legacy_alert(notice, thresholds):
+    """Older tabs can only explain a subset of notices. Project the selected one."""
+    if notice is None:
+        return None
+    base = dict(level=notice['level'])
+    if notice['kind'] == 'sign-in-expiry':
+        return dict(base, reason='login', rtDays=notice.get('days'))
+    if notice['kind'] == 'signed-out' and notice['agent'] == 'codex':
+        return dict(base, reason='codex-login')
+    if notice['kind'] != 'quota':
+        return None
+    agent, window = notice['agent'], notice.get('window')
+    use, reset = notice['use'], notice.get('reset')
+    if agent == 'claude' and (window == '7d' or (window == '5h' and thresholds)):
+        return dict(base, reason='usage', claudeWindow=window, thresholds=thresholds,
+                    **{'use' + window: use, 'reset' + window: reset})
+    if agent == 'codex' and window == '7d':
+        return dict(base, reason='codex', codexUse7d=use, codexReset7d=reset)
+    return None
 
 
 def account_alert(url):
-    """The accounts app's grade of the account in use, read over loopback. Unreadable = no grade."""
+    """Read the installed app's provider notices over loopback."""
     if not isinstance(url, str) or not url.startswith('http://127.0.0.1:'):
-        return None
+        return [], {}
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
             data = json.loads(response.read())
     except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get('level') not in ('none', 'warn', 'crit'):
-        return None
-    return {key: data.get(key) for key in ALERT_FIELDS}
+        return [], {}
+    if not isinstance(data, dict):
+        return [], {}
+    candidates = data.get('notices')
+    if not isinstance(candidates, list):
+        return [], {}
+    notices = []
+    for item in candidates:
+        if (not isinstance(item, dict) or item.get('agent') not in COMMANDS
+                or item.get('level') not in ('warn', 'crit')
+                or item.get('kind') not in ('quota', *SIGN_IN_KINDS)):
+            continue
+        notice = {key: item[key] for key in ('level', 'kind', 'agent', 'window', 'use', 'reset', 'group', 'days')
+                  if key in item}
+        if notice['kind'] == 'quota':
+            use = notice.get('use')
+            if type(use) not in (int, float) or not 0 <= use < math.inf:
+                continue
+            # Older accounts apps had only the percentage and a pre-limit critical grade.
+            exhausted = item.get('exhausted', use >= 100) is True
+            notice.update(exhausted=exhausted, level='crit' if exhausted else 'warn')
+        notices.append(notice)
+    thresholds = data.get('thresholds')
+    return notices, thresholds if isinstance(thresholds, dict) else {}
 
 
 
@@ -143,7 +203,7 @@ def account_alert(url):
 # 2026-10-30). `input` is what the owner pastes back: an approval code or an API key.
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 LOGIN = {
-    'claude': dict(link=r'https://claude\.com/cai/oauth/authorize\S+', input='code'),
+    'claude': dict(link=r'https://(?:claude\.ai|claude\.com/cai)/oauth/authorize\S+', input='code'),
     'codex': dict(link=r'https://auth\.openai\.com/codex/device\S*', code=r'\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b', input=None),
     'opencode': dict(ready='Enter your API key', input='key'),
     'agy': dict(link=r'https://accounts\.google\.com/o/oauth2/auth\S+', choose='Select login method', input='code'),
@@ -214,13 +274,23 @@ def login_submit(agent, value):
     return dict(ok=True)
 
 
+AGY_READY = ('do you trust', '? for shortcuts', 'signed in', 'ask anything', 'type a message', '/help', 'gemini ')
+
+
 def login_check(agent):
-    # agy has no status command: its sign-in is done once it stops asking for a code.
+    # agy has no status command: after submitting the code it exchanges the token and loads
+    # plans before entering its workspace screen. Wait for that screen before releasing tmux,
+    # otherwise killing tmux while the code prompt is gone aborts token persistence.
     text = screen(agent)
     running = text is not None
-    waiting = running and 'authorization code' in text
-    if running and not waiting and agent == 'agy':
-        tmux('kill-session', '-t', 'login-' + agent)   # signed in; agy's own prompt is not needed
+    if agent == 'agy':
+        lower = (text or '').lower()
+        ready = running and 'authorization code' not in lower and any(marker in lower for marker in AGY_READY)
+        waiting = running and not ready
+        if ready:
+            tmux('kill-session', '-t', 'login-' + agent)   # signed in; agy's own prompt is not needed
+    else:
+        waiting = running and 'authorization code' in text
     return dict(ok=True, running=running, waiting=waiting)
 
 

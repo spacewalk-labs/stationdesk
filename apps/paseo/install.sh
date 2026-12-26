@@ -573,6 +573,84 @@ else
    esac
 fi
 
+# --- 2c1. Claude picker learns new models from Anthropic /v1/models ---
+# The manifest above is pinned at build time, so a Claude model released later
+# (Fable 5.2) never reached the picker while Codex (model/list) and agy
+# (`agy models`) followed their providers live. This adds models newer than every
+# manifest entry of their line; offline or no credentials = manifest only.
+CLAUDE_MODELS_JS="$PASEO_SERVER_DIR/dist/server/server/agent/providers/claude/models.js"
+LIVE_MODELS_PATCHER="$HERE/patches/claude-live-models.mjs"
+LIVE_MODELS_TEST="$HERE/patches/claude-live-models.test.mjs"
+if [ "${STATIONDESK_DRY_RUN:-0}" = 1 ]; then
+  log "[dry] let the Claude picker discover new models in $CLAUDE_MODELS_JS"
+elif [ ! -f "$CLAUDE_MODELS_JS" ] || [ ! -f "$CLAUDE_MANIFEST_JS" ]; then
+  log "warning: claude/models.js or model-manifest.js not found under $PASEO_SERVER_DIR — live Claude models skipped (paseo dist layout changed?)"
+elif [ ! -f "$LIVE_MODELS_PATCHER" ] || [ ! -f "$LIVE_MODELS_TEST" ]; then
+  log "warning: Claude live-models patcher or behaviour test missing under $HERE — skipped"
+else
+  # Manifest first: models.js imports the builder this exports (a plain export, no
+  # behaviour change), so the models.js candidate below is tested against it.
+  lx_rc=0
+  lx_out="$(node "$LIVE_MODELS_PATCHER" manifest "$CLAUDE_MANIFEST_JS" 2>&1)" || lx_rc=$?
+  case "$lx_rc" in
+    10) : ;;
+    0)
+      node --check "$CLAUDE_MANIFEST_JS.paseo-new.mjs" \
+        || { rm -f "$CLAUDE_MANIFEST_JS.paseo-new.mjs"; die "Claude live-models manifest candidate is invalid JS"; }
+      mv "$CLAUDE_MANIFEST_JS.paseo-new.mjs" "$CLAUDE_MANIFEST_JS" || die "Claude live-models manifest mv failed"
+      ;;
+    20) : ;;   # reported once below, as the pair
+    *) die "Claude live-models manifest patcher error (rc=$lx_rc): $lx_out" ;;
+  esac
+  lm_rc=20 lm_out="$lx_out"
+  if [ "$lx_rc" -ne 20 ]; then
+    lm_rc=0
+    lm_out="$(node "$LIVE_MODELS_PATCHER" models "$CLAUDE_MODELS_JS" 2>&1)" || lm_rc=$?
+  fi
+  case "$lm_rc" in
+    10) log "Claude live models already applied" ;;
+    20) patch_skipped "claude-live-models" "$lm_out" ;;
+    0)
+      LM_TMP="${CLAUDE_MODELS_JS}.paseo-new.mjs"
+      node --check "$LM_TMP" || { rm -f "$LM_TMP"; die "Claude live-models candidate is invalid JS"; }
+      node "$LIVE_MODELS_TEST" "$LM_TMP" >/dev/null \
+        || { rm -f "$LM_TMP"; die "Claude live-models candidate failed its behaviour check"; }
+      mv "$LM_TMP" "$CLAUDE_MODELS_JS" || die "Claude live-models mv failed"
+      log "Claude live models applied (picker follows /v1/models)"
+      ;;
+    *) log "warning: Claude live-models patcher error (rc=$lm_rc): $lm_out — skipped" ;;
+  esac
+fi
+
+# --- 2c1b. A minor version is part of a Claude model id ---
+# The runtime normalizer turned "claude-fable-5-2" into "claude-fable-5" and stored
+# it as the session's model on SDK init. Minor-versioned ids now resolve as such.
+RUNTIME_MINOR_PATCHER="$HERE/patches/claude-runtime-model-minor.mjs"
+RUNTIME_MINOR_TEST="$HERE/patches/claude-runtime-model-minor.test.mjs"
+if [ "${STATIONDESK_DRY_RUN:-0}" = 1 ]; then
+  log "[dry] keep minor versions in Claude runtime model ids ($CLAUDE_MANIFEST_JS)"
+elif [ ! -f "$CLAUDE_MANIFEST_JS" ]; then
+  log "warning: model-manifest.js not found ($CLAUDE_MANIFEST_JS) — runtime model minor skipped (paseo dist layout changed?)"
+elif [ ! -f "$RUNTIME_MINOR_PATCHER" ] || [ ! -f "$RUNTIME_MINOR_TEST" ]; then
+  log "warning: Claude runtime-model-minor patcher or behaviour test missing under $HERE — skipped"
+else
+  rm_rc=0
+  rm_out="$(node "$RUNTIME_MINOR_PATCHER" "$CLAUDE_MANIFEST_JS" 2>&1)" || rm_rc=$?
+  case "$rm_rc" in
+    10) log "Claude runtime model minor already applied" ;;
+    20) patch_skipped "claude-runtime-model-minor" "$rm_out" ;;
+    0)
+      RM_TMP="${CLAUDE_MANIFEST_JS}.paseo-new.mjs"
+      node --check "$RM_TMP" || { rm -f "$RM_TMP"; die "Claude runtime-model-minor candidate is invalid JS"; }
+      node "$RUNTIME_MINOR_TEST" "$RM_TMP" >/dev/null \
+        || { rm -f "$RM_TMP"; die "Claude runtime-model-minor candidate failed its behaviour check"; }
+      mv "$RM_TMP" "$CLAUDE_MANIFEST_JS" || die "Claude runtime-model-minor mv failed"
+      log "Claude runtime model minor applied (claude-fable-5-2 stays claude-fable-5-2)"
+      ;;
+    *) log "warning: Claude runtime-model-minor patcher error (rc=$rm_rc): $rm_out — skipped" ;;
+  esac
+fi
+
 # --- 2c2. OpenCode picker: grok-4.6 first, grok-build next, thinking default high ---
 # OpenCode's catalog order and first-variant default put grok-4.6 last at low.
 # Picker/create-form only: an already-running agent's model string is untouched.

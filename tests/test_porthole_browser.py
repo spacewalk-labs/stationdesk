@@ -1,11 +1,13 @@
 """Exercise the shipped floating Porthole across a real cross-origin iframe."""
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import Error as PlaywrightError, sync_playwright
 except ImportError:
+    PlaywrightError = Exception
     sync_playwright = None
 
 
@@ -253,3 +255,121 @@ class PortholeBrowserTests(unittest.TestCase):
                         self.assertEqual([255, 255, 255, 255], page.evaluate(centre))
                     page.close()
             browser.close()
+
+    def test_go_back_row_handles_cross_port_history_new_tabs_and_unclosable_tabs(self):
+        source = (Path(__file__).parents[1] / 'hub/web/assets/porthole.js').read_text()
+        doc = '''<!doctype html><a id="toc" href="#s1">Section</a><a id="sub" href="/sub.html">Sub</a><div id="s1">Body</div>
+          <script src="/stationdesk-porthole.js" data-hub-url="https://station.test" data-badge="0" data-secret="0"></script>'''
+        sub = '''<!doctype html><p>Sub</p>
+          <script src="/stationdesk-porthole.js" data-hub-url="https://station.test" data-badge="0" data-secret="0"></script>'''
+        opener = '''<!doctype html>
+          <a id="same" href="https://station.test:8000/doc.html">Same</a>
+          <button id="popup" onclick="window.open('https://station.test:8000/doc.html','_blank','noopener,noreferrer')">Popup</button>
+          <script src="/stationdesk-porthole.js" data-hub-url="https://station.test" data-badge="0" data-secret="0"></script>'''
+
+        def fulfill(route):
+            url = route.request.url
+            if url.endswith('/stationdesk-porthole.js'):
+                route.fulfill(body=source, content_type='application/javascript')
+            elif 'sub.html' in url:
+                route.fulfill(body=sub, content_type='text/html; charset=utf-8')
+            elif 'doc.html' in url:
+                route.fulfill(body=doc, content_type='text/html; charset=utf-8')
+            else:
+                route.fulfill(body=opener, content_type='text/html; charset=utf-8')
+
+        def click_closing(target, label):
+            btn = target.get_by_role('button', name=label, exact=True)
+            btn.wait_for(state='visible')
+            with target.expect_event('close'):
+                try:
+                    btn.click()
+                except PlaywrightError as exc:
+                    if 'closed' not in str(exc):
+                        raise
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--no-sandbox'])
+            for lang, home, back in (('en', 'Go to StationDesk', 'Go back'), ('ko', 'StationDesk 홈', '뒤로가기')):
+                with self.subTest(lang=lang):
+                    ctx = browser.new_context(viewport={'width': 390, 'height': 844})
+                    if lang == 'ko':
+                        ctx.add_init_script("localStorage.setItem('stationdesk-language','ko')")
+                    ctx.route('**/*', fulfill)
+                    page = ctx.new_page()
+                    errors = []
+                    page.on('pageerror', lambda error: errors.append(str(error)))
+
+                    # 1. Cross-port (:443 -> :8000), same-port (:8000 -> /sub.html), and Hub roundtrip all step back.
+                    page.goto('https://station.test/publish/')
+                    page.click('#same')
+                    page.wait_for_url('https://station.test:8000/doc.html')
+                    self.assertFalse(page.evaluate('Boolean(window.navigation && window.navigation.canGoBack)'))
+                    page.click('#sub')
+                    page.wait_for_url('https://station.test:8000/sub.html')
+                    page.click('#stationdesk-porthole')
+                    rows = page.locator(f'div:has(> button:has-text("{home}"))').last.locator(':scope > button')
+                    self.assertEqual([home, back], rows.all_inner_texts()[:2])
+                    rows.nth(1).click()
+                    page.wait_for_url('https://station.test:8000/doc.html')
+                    page.click('#stationdesk-porthole')
+                    page.get_by_role('button', name=home, exact=True).click()
+                    page.wait_for_url('https://station.test/')
+                    page.click('#stationdesk-porthole')
+                    page.get_by_role('button', name=back, exact=True).click()
+                    page.wait_for_url('https://station.test:8000/doc.html')
+                    page.click('#stationdesk-porthole')
+                    page.get_by_role('button', name=back, exact=True).click()
+                    page.wait_for_url('https://station.test/publish/')
+
+                    # 2. Paseo-style _blank popup + #toc jump: first back steps off #s1, second closes the tab.
+                    with ctx.expect_page() as info:
+                        page.click('#popup')
+                    popup = info.value
+                    popup.wait_for_url('https://station.test:8000/doc.html')
+                    popup.click('#toc')
+                    popup.wait_for_url('https://station.test:8000/doc.html#s1')
+                    popup.click('#stationdesk-porthole')
+                    popup.get_by_role('button', name=back, exact=True).click()
+                    popup.wait_for_url('https://station.test:8000/doc.html')
+                    self.assertFalse(popup.is_closed())
+                    popup.click('#stationdesk-porthole')
+                    click_closing(popup, back)
+                    self.assertTrue(popup.is_closed())
+
+                    # 3. _blank popup -> Go to StationDesk (:443) -> browser Back (:8000): forward cross-origin
+                    # history leaves history.length=2 > entries.length=1, yet Go back still closes the root tab.
+                    with ctx.expect_page() as info2:
+                        page.click('#popup')
+                    popup2 = info2.value
+                    popup2.wait_for_url('https://station.test:8000/doc.html')
+                    popup2.click('#stationdesk-porthole')
+                    popup2.get_by_role('button', name=home, exact=True).click()
+                    popup2.wait_for_url('https://station.test/')
+                    popup2.go_back()
+                    popup2.wait_for_url('https://station.test:8000/doc.html')
+                    self.assertEqual(2, popup2.evaluate('history.length'))
+                    popup2.click('#stationdesk-porthole')
+                    click_closing(popup2, back)
+                    self.assertTrue(popup2.is_closed())
+                    self.assertEqual([], errors)
+                    ctx.close()
+            browser.close()
+
+            # 4. Non-script tab where window.close() is refused (including after Hub visit + browser Back):
+            # Go back falls back to HUB instead of doing nothing.
+            with tempfile.TemporaryDirectory() as profile:
+                ctx = p.chromium.launch_persistent_context(profile, args=['--no-sandbox'])
+                ctx.route('**/*', fulfill)
+                tab = ctx.pages[0]
+                tab.evaluate('location.replace("https://station.test:8000/doc.html")')
+                tab.wait_for_url('https://station.test:8000/doc.html')
+                tab.click('#stationdesk-porthole')
+                tab.get_by_role('button', name='Go to StationDesk', exact=True).click()
+                tab.wait_for_url('https://station.test/')
+                tab.go_back()
+                tab.wait_for_url('https://station.test:8000/doc.html')
+                tab.click('#stationdesk-porthole')
+                tab.get_by_role('button', name='Go back', exact=True).click()
+                tab.wait_for_url('https://station.test/')
+                ctx.close()

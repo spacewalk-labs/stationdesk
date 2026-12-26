@@ -36,8 +36,9 @@ class AgentConfigurationTests(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertEqual(claude.read_bytes(), b'User instructions\r\nunchanged\xff')
         self.assertEqual(target.read_bytes(), b'prefix\r\n' + wiring.BEGIN + b'\n' + self.facts.read_bytes() + wiring.END + b'\r\nsuffix\xff')
-        for rule in ('.claude/rules/stationdesk.md', '.gemini/config/rules/stationdesk.md'):
-            self.assertEqual((self.home / rule).resolve(), self.facts)
+        self.assertEqual((self.home / '.claude/rules/stationdesk.md').resolve(), self.facts)
+        agy = self.home / '.gemini/config/rules/stationdesk.md'
+        self.assertEqual(agy.read_bytes(), b'---\ntrigger: always_on\n---\n' + self.facts.read_bytes())
         self.assertFalse((self.home / '.config/opencode/AGENTS.md').exists())
         before = {p: p.read_bytes() for p in self.home.rglob('*') if p.is_file()}
         self.assertEqual(wiring.configure(self.root, self.home), [])
@@ -45,6 +46,14 @@ class AgentConfigurationTests(unittest.TestCase):
         self.facts.write_text('Changed facts\n')
         self.assertEqual(wiring.configure(self.root, self.home), [])
         self.assertIn(b'Changed facts', target.read_bytes())
+        self.assertIn(b'Changed facts', agy.read_bytes())
+
+    def test_untriggered_agy_link_is_replaced(self):
+        agy = self.home / '.gemini/config/rules/stationdesk.md'
+        agy.parent.mkdir(parents=True)
+        agy.symlink_to(self.facts)
+        self.assertEqual(wiring.configure(self.root, self.home), [])
+        self.assertTrue(agy.read_bytes().startswith(b'---\ntrigger: always_on\n---\n'))
 
     def test_jsonc_preserves_comments_provider_model_and_nested_instructions(self):
         original = '''{

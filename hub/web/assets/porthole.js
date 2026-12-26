@@ -53,7 +53,7 @@
   var peekNormalMs = 15000, peekUrgentMs = 90000;
   try {
     var self = document.currentScript ||
-      document.querySelector('script[src$="/porthole.js"], script[src="/stationdesk-porthole.js"]');
+      document.querySelector('script[src*="/porthole.js"], script[src*="/stationdesk-porthole.js"]');
     if (self && self.dataset) {
       if (self.dataset.mode === "corner" || self.dataset.mode === "native") mode = self.dataset.mode;
       if (self.dataset.target) targetSelector = self.dataset.target;
@@ -73,6 +73,7 @@
   secretBase = wantSecret ? secretBase || HUB + "devterm/secret.html" : "";   // the form alone, no terminal
   var UNREAD_URL = "/monitor/api/owner/messages/preview";
   var ALERT_URL = wantBadge ? "/accounts/status.json" : "";
+  var sessionScoped = self && self.dataset.accountScope === "session";
   var POLL_MS = 30000;
   var POS_KEY = "stationdesk:btn-pos-v1";
   function stationdeskResolveSlot(doc, selector) {
@@ -114,7 +115,6 @@
   var btn = document.createElement("button");
   btn.id = ID;
   btn.type = "button";
-  btn.title = t("Porthole — messages and tools", "포트홀 — 메시지와 도구");
   btn.setAttribute("aria-label", t("Porthole — messages and tools", "포트홀 — 메시지와 도구"));
   var S = btn.style;                                 // inline styles = isolated from app CSS
   S.position = "fixed";
@@ -159,7 +159,8 @@
   var orbitAnimations = [], orbitDuration = 0;
   var reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   function motion() {
-    var duration = reducedMotion.matches || !lg.animate ? 0 : alertLevel === 'crit' ? 2000 : (alertLevel === 'warn' || peekEl) ? 6000 : 0;
+    var notice = selectedNotice;
+    var duration = reducedMotion.matches || !lg.animate ? 0 : notice && notice.level === 'crit' ? 2000 : (notice || peekEl) ? 6000 : 0;
     if (duration === orbitDuration) return;
     orbitDuration = duration;
     orbitAnimations.forEach(function(animation) { animation.cancel(); });
@@ -276,11 +277,18 @@
     if (n > 0) {
       badge.textContent = n > 99 ? "99+" : String(n);
       badge.style.display = "block";
-      btn.setAttribute("aria-label", t("Porthole, " + n + " needs action", "포트홀, 확인할 메시지 " + n + "개"));
     } else {
       badge.style.display = "none";
-      btn.setAttribute("aria-label", t("Porthole — messages and tools", "포트홀 — 메시지와 도구"));
     }
+    describeButton();
+  }
+  function describeButton() {
+    var notice = selectedNotice;
+    var label = unreadCount
+      ? t("Porthole, " + unreadCount + " needs action", "포트홀, 확인할 메시지 " + unreadCount + "개")
+      : t("Porthole — messages and tools", "포트홀 — 메시지와 도구");
+    if (notice) label += " · " + noticeText(notice);
+    btn.setAttribute("aria-label", label);
   }
   function pollUnread() {
     fetch(UNREAD_URL, { cache: "no-store" })
@@ -391,48 +399,48 @@
   window.addEventListener("resize", refreshPlacement);
   window.addEventListener("stationdesk:layout-changed", refreshPlacement);
   window.addEventListener("scroll", positionPeek, true);
-  var RING_BASE = S.boxShadow, BTN_TITLE = btn.title;
-  var alertLevel = "", alertInfo = null, blinkTimer = null, blinkOn = false;
-  function paintRing() {
-    if (blinkTimer) { clearInterval(blinkTimer); blinkTimer = null; }
-    if (alertLevel === "warn") {
-      S.boxShadow = RING_BASE + ", 0 0 0 3px #e6b34d, 0 0 12px rgba(230,179,77,.65)";
-    } else if (alertLevel === "crit") {
-      blinkOn = true;
-      var flip = function () {
-        S.boxShadow = blinkOn
-          ? RING_BASE + ", 0 0 0 3px #e05a5a, 0 0 14px rgba(224,90,90,.8)"
-          : RING_BASE + ", 0 0 0 3px rgba(224,90,90,.35)";
-        blinkOn = !blinkOn;
-      };
-      flip();
-      blinkTimer = setInterval(flip, 700);
-    } else {
-      S.boxShadow = RING_BASE;
-    }
-    // Hovering a lit ring names its reason before anything is opened.
-    var why = ringReason(alertInfo);
-    btn.title = why ? why + " — " + BTN_TITLE : BTN_TITLE;
-    motion();
+  var RING_BASE = S.boxShadow;
+  var alertInfo = null, alertRequest = 0, selectedNotice = null;
+  function sessionAccountAgent() {
+    var agent = document.documentElement.dataset.stationdeskAccountAgent;
+    return agent && Object.hasOwn(NOTICE_NAMES, agent) ? agent : null;
   }
-  function pollAlert() {
+  function selectNotice(snapshot, scoped, agent) {
+    if (!snapshot) return null;
+    if (!scoped) return snapshot.notice || null;
+    return agent ? snapshot.notices?.[agent] || null : null;
+  }
+  function updateNotice() {
+    selectedNotice = selectNotice(alertInfo, sessionScoped, sessionAccountAgent());
+    var notice = selectedNotice;
+    var ring = notice && RING[notice.level];
+    S.boxShadow = ring ? (RING_BASE === "none" ? "" : RING_BASE + ", ") + ring.shadow : RING_BASE;
+    describeButton();
+    motion();
+    renderAccounts();
+  }
+  async function pollAlert() {
     if (!ALERT_URL) return;
-    fetch(ALERT_URL, { cache: "no-store" })
-      .then(function (r) { if (!r.ok) throw 0; return r.json(); })
-      .then(function (a) {
-        alertInfo = a || null;
-        alertLevel = a && a.status === "warning" ? "warn" : a && a.status === "critical" ? "crit" : "";
-        var login = document.getElementById("agent-login");
-        if (login) login.hidden = a.needs_login !== true;
-        paintRing();
-        renderAccounts();
-      })
-      .catch(function () { alertInfo = null; alertLevel = ""; paintRing(); renderAccounts(); });
+    var request = ++alertRequest;
+    var snapshot = null;
+    try {
+      var response = await fetch(ALERT_URL, { cache: "no-store" });
+      if (response.ok) snapshot = await response.json();
+    } catch (_) {}
+    if (request !== alertRequest) return;
+    alertInfo = snapshot;
+    var login = document.getElementById("agent-login");
+    if (login && snapshot) login.hidden = snapshot.needs_login !== true;
+    updateNotice();
+  }
+  if (sessionScoped) {
+    window.addEventListener("stationdesk:account-context-changed", updateNotice);
   }
   var menuEl = null, modalEl = null, menuSizeObserver = null;
   function closeMenu() {
     if (menuSizeObserver) { menuSizeObserver.disconnect(); menuSizeObserver = null; }
     if (menuEl) { menuEl.remove(); menuEl = null; }
+    accountsEl = null;
   }
   function positionMenu() {
     if (!menuEl) return;
@@ -447,8 +455,10 @@
   function closeModal() { if (modalEl) { modalEl.remove(); modalEl = null; pollAlert(); } }
   // The ring's colours. A row that lit the ring wears the same colour, so the menu
   // shows where the ring's colour comes from; every other hint stays grey.
-  var RING = { warn: { line: "#e6b34d", fill: "rgba(230,179,77,.12)" },
-               crit: { line: "#e05a5a", fill: "rgba(224,90,90,.14)" } };
+  var RING = { warn: { line: "#e6b34d", fill: "rgba(230,179,77,.12)",
+                       shadow: "0 0 0 3px #e6b34d, 0 0 12px rgba(230,179,77,.65)" },
+               crit: { line: "#e05a5a", fill: "rgba(224,90,90,.14)",
+                       shadow: "0 0 0 3px #e05a5a, 0 0 14px rgba(224,90,90,.8)" } };
   function menuRow(label, sub, onClick, level) {
     var lit = RING[level];
     var b = document.createElement("button");
@@ -476,6 +486,18 @@
     b.addEventListener("click", function (e) { e.preventDefault(); e.stopPropagation(); onClick(); });
     return b;
   }
+  function safePanelUrl(raw) {
+    try {
+      var u = new URL(raw, HUB);
+      return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "";
+    } catch (_) { return ""; }
+  }
+  function standalonePanelUrl(href) {
+    if (!href) return "";
+    var u = new URL(href);
+    u.searchParams.delete("embed");
+    return u.href;
+  }
   function openPanel(which, title, base, width, height) {
     closeMenu();
     closeModal();
@@ -490,33 +512,98 @@
     head.style.cssText = "flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:10px 12px;" +
       "border-bottom:1px solid #2c3240;color:#f2f5fa;font:600 14px -apple-system,system-ui,sans-serif;";
     var ttl = document.createElement("span"); ttl.textContent = title; ttl.style.flex = "1";
+    var safeBase = safePanelUrl(base);
+    var newTabHref = standalonePanelUrl(safeBase);
+    var reloadHead = null, openHead = null;
+    if (safeBase) {
+      reloadHead = document.createElement("button");
+      reloadHead.type = "button";
+      reloadHead.textContent = "↻";
+      reloadHead.setAttribute("aria-label", t("Retry", "다시 시도"));
+      reloadHead.style.cssText = "width:34px;height:30px;border:none;border-radius:8px;background:#2b3242;color:#e8ecf4;font-size:15px;line-height:1;cursor:pointer;";
+      openHead = document.createElement("a");
+      openHead.href = newTabHref;
+      openHead.target = "_blank";
+      openHead.rel = "noopener";
+      openHead.textContent = "↗";
+      openHead.setAttribute("aria-label", t("Open in new tab", "새 탭에서 열기"));
+      openHead.style.cssText = "display:inline-flex;align-items:center;justify-content:center;width:34px;height:30px;border-radius:8px;background:#2b3242;color:#e8ecf4;text-decoration:none;font-size:15px;line-height:1;";
+    }
     var x = document.createElement("button");
     x.type = "button"; x.textContent = "✕";
     x.setAttribute("aria-label", t("Close", "닫기"));
     x.style.cssText = "width:34px;height:30px;border:none;border-radius:8px;background:#3a4254;color:#fff;" +
       "font-size:17px;line-height:1;cursor:pointer;";
     x.addEventListener("click", function (e) { e.preventDefault(); closeModal(); });
-    head.appendChild(ttl); head.appendChild(x);
+    head.appendChild(ttl);
+    if (reloadHead) head.appendChild(reloadHead);
+    if (openHead) head.appendChild(openHead);
+    head.appendChild(x);
     var frame = document.createElement("iframe");
-    frame.src = base;
+    var loadTimer = null;
     frame.setAttribute("allow", "clipboard-write");
     frame.style.cssText = "flex:1 1 auto;width:100%;border:none;background:#1b1f29;";
     var note = document.createElement("div");
     note.style.cssText = "display:none;padding:14px;color:#c3c9d4;font:12.5px/1.6 -apple-system,system-ui,sans-serif;";
+    var noteMsg = document.createElement("div");
+    var noteActions = document.createElement("div");
+    noteActions.style.cssText = "display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;";
+    var retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.textContent = t("Retry", "다시 시도");
+    retryBtn.style.cssText = "padding:6px 12px;border:none;border-radius:8px;background:#3a4254;color:#fff;font:600 12.5px -apple-system,system-ui,sans-serif;cursor:pointer;";
+    noteActions.appendChild(retryBtn);
+    if (newTabHref) {
+      var openLink = document.createElement("a");
+      openLink.href = newTabHref;
+      openLink.target = "_blank";
+      openLink.rel = "noopener";
+      openLink.textContent = t("Open in new tab", "새 탭에서 열기");
+      openLink.style.cssText = "display:inline-flex;align-items:center;padding:6px 12px;border:1px solid #465366;border-radius:8px;color:#e8ecf4;text-decoration:none;font:600 12.5px -apple-system,system-ui,sans-serif;";
+      noteActions.appendChild(openLink);
+    }
+    note.appendChild(noteMsg);
+    note.appendChild(noteActions);
+    function startLoadTimer() {
+      clearTimeout(loadTimer);
+      loadTimer = setTimeout(function () {
+        loadTimer = null;
+        if (modalEl !== ov) return;
+        frame.style.display = "none";
+        note.style.display = "block";
+        noteMsg.textContent = t("The panel did not load within 12s: ", "12초 안에 패널을 불러오지 못했습니다: ") + safeBase +
+          t(" — check that its surface is installed and reachable on that address.", " — 해당 주소에 앱이 설치되어 있고 접속 가능한지 확인하세요.");
+      }, 12000);
+    }
+    function reloadPanel() {
+      if (!safeBase) return;
+      note.style.display = "none";
+      frame.style.display = "";
+      frame.src = safeBase;
+      startLoadTimer();
+    }
+    frame.addEventListener("load", function () {
+      clearTimeout(loadTimer);
+      loadTimer = null;
+      frame.style.display = "";
+      note.style.display = "none";
+    });
+    retryBtn.addEventListener("click", reloadPanel);
+    if (reloadHead) reloadHead.addEventListener("click", reloadPanel);
+    if (safeBase) frame.src = safeBase;
     box.appendChild(head); box.appendChild(frame); box.appendChild(note);
     ov.appendChild(box);
     ov.addEventListener("click", function (e) { if (e.target === ov) closeModal(); });
     (document.body || document.documentElement).appendChild(ov);
     modalEl = ov;
-    var loaded = false;
-    frame.addEventListener("load", function () { loaded = true; });
-    setTimeout(function () {
-      if (loaded || modalEl !== ov) return;
+    if (safeBase) {
+      startLoadTimer();
+    } else {
       frame.style.display = "none";
       note.style.display = "block";
-      note.textContent = t("The panel did not load within 6s: ", "6초 안에 패널을 불러오지 못했습니다: ") + frame.src +
-        t(" — check that its surface is installed and reachable on that address.", " — 해당 주소에 앱이 설치되어 있고 접속 가능한지 확인하세요.");
-    }, 6000);
+      noteActions.style.display = "none";
+      noteMsg.textContent = t("Invalid panel address.", "잘못된 패널 주소입니다.");
+    }
   }
   function safePad(px) {
     return "padding:max(" + px + "px, env(safe-area-inset-top, 0px)) max(" + px + "px, env(safe-area-inset-right, 0px)) " +
@@ -601,55 +688,49 @@
     });
     return li;
   }
-  // Why the ring is lit, in one sentence: the accounts app's grade of the account in use
-  // first, else the sign-in rows that raised the status. A lit ring always has a reason.
   var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  function alertText(a) {
-    if (!a || a.level === "none") return "";
-    function at(iso) {
-      var d = iso ? new Date(iso) : null;
-      if (!d || isNaN(d.getTime())) return "";
-      var hm = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
-      return " · " + t("resets " + MONTHS[d.getMonth()] + " " + d.getDate() + ", " + hm,
-                       (d.getMonth() + 1) + "월 " + d.getDate() + "일 " + hm + " 리셋");
+  var WINDOWS = { "5h": ["5-hour", "5시간"], "7d": ["weekly", "주간"], rolling: ["5-hour", "5시간"],
+                  weekly: ["weekly", "주간"], monthly: ["monthly", "월간"] };
+  var NOTICE_NAMES = { claude: "Claude", codex: "Codex", agy: "agy (Gemini)", opencode: "OpenCode" };
+  function noticeText(n) {
+    var name = NOTICE_NAMES[n.agent];
+    if (n.kind === "sign-in-expiry")
+      return t("Claude sign-in expires in " + n.days + " days", "Claude 다시 로그인까지 " + n.days + "일");
+    if (n.kind === "key-expired")
+      return t("OpenCode Go key revoked or subscription ended · change the key", "OpenCode Go 키 만료·구독 끊김 · 키 교체");
+    if (n.kind === "signed-out" && name)
+      return t(name + " signed out · sign in again", name + " 로그아웃됨 · 다시 로그인");
+    if (n.kind === "unknown" && name)
+      return t("Couldn't check " + name + " sign-in", name + " 로그인 상태를 확인하지 못함");
+    var windowLabel = WINDOWS[n.window];
+    if (n.kind === "quota" && name && windowLabel) {
+      if (n.agent === "opencode") name = "OpenCode Go";
+      if (n.agent === "agy") {
+        if (/^GEMINI/i.test(n.group)) name = "agy Gemini";
+        else if (n.group === "CLAUDE AND GPT MODELS") name = t("agy Claude/GPT models", "agy Claude/GPT 모델");
+        else name = "agy " + n.group;
+      }
+      var text = t(name + " " + windowLabel[0] + " usage ", name + " " + windowLabel[1] + " 사용량 ") + n.use + "%";
+      var reset = n.reset && new Date(n.reset);
+      if (!reset || isNaN(reset.getTime())) return text;
+      var hm = String(reset.getHours()).padStart(2, "0") + ":" + String(reset.getMinutes()).padStart(2, "0");
+      return text + t(" · resets " + MONTHS[reset.getMonth()] + " " + reset.getDate() + ", " + hm,
+                      " · " + (reset.getMonth() + 1) + "월 " + reset.getDate() + "일 " + hm + " 리셋");
     }
-    if (a.reason === "login") return t("Claude sign-in expires in " + a.rtDays + " days", "Claude 다시 로그인까지 " + a.rtDays + "일");
-    if (a.reason === "codex-login") return t("Codex signed out · sign in again", "Codex 로그아웃됨 · 다시 로그인");
-    if (a.reason === "codex") return t("Codex weekly usage ", "Codex 주간 사용량 ") + a.codexUse7d + "%" + at(a.codexReset7d);
-    // Name the window that tripped, graded on its own thresholds (5h and weekly differ);
-    // at equal grade the weekly one lasts longer, so it is the one to know.
-    var th = a.thresholds || {};
-    function grade(use, warn, crit) { return use == null ? 0 : use >= crit ? 2 : use >= warn ? 1 : 0; }
-    var five = grade(a.use5h, th.warn5, th.crit5) > grade(a.use7d, th.warn7, th.crit7);
-    return five ? t("Claude 5-hour usage ", "Claude 5시간 사용량 ") + a.use5h + "%" + at(a.reset5h)
-      : t("Claude weekly usage ", "Claude 주간 사용량 ") + a.use7d + "%" + at(a.reset7d);
-  }
-  function ringReason(info) {
-    if (!alertLevel || !info) return "";
-    // The grade speaks for the ring only when it set the ring's colour; a signed-out CLI
-    // under a merely busy account is red, and red must name the sign-out.
-    var a = info.account_alert, text = a && a.level === alertLevel ? alertText(a) : "";
-    if (text) return text;
-    var known = info.known || [];
-    var names = {};
-    ACCOUNT_AGENTS.forEach(function (a) { names[a[0]] = a[1]; });
-    var rows = (info.agents || []).filter(function (r) { return known.indexOf(r.id) >= 0; });
-    var out = rows.filter(function (r) { return r.status === "logged_out"; })[0];
-    if (out) return t(names[out.id] + " signed out · sign in again", names[out.id] + " 로그아웃됨 · 다시 로그인");
-    var unread = rows.filter(function (r) { return r.logged_in == null; })[0];
-    if (unread) return t("Couldn't check " + names[unread.id] + " sign-in", names[unread.id] + " 로그인 상태를 확인하지 못함");
-    return alertText(a) || t("An account needs attention", "계정 확인 필요");
+    return t("An account needs attention", "계정 확인 필요");
   }
   function renderAccounts() {
     if (!accountsEl) return;
+    var notice = selectedNotice;
     accountsEl.textContent = "";
-    if (alertInfo && typeof alertInfo.account_panel === "string" && alertInfo.account_panel) {
+    var companyPanel = alertInfo && typeof alertInfo.account_panel === "string" && alertInfo.account_panel;
+    if (companyPanel || sessionScoped) {
       // One row like its neighbours; when the ring is lit, this row says why, in the ring's colour.
-      var panelUrl = new URL(alertInfo.account_panel, HUB).href;
-      accountsEl.appendChild(menuRow(t("Subscription accounts", "구독 계정"), ringReason(alertInfo), function () {
-        openPanel("accounts", t("Subscription accounts", "구독 계정"),
-          panelUrl, 720, 640);
-      }, alertLevel));
+      var panelUrl = (companyPanel && safePanelUrl(companyPanel)) || accountBase;
+      var title = companyPanel ? t("Subscription accounts", "구독 계정") : t("Agent accounts", "에이전트 계정");
+      accountsEl.appendChild(menuRow(title, notice ? noticeText(notice) : "", function () {
+        openPanel("accounts", title, panelUrl, 720, 640);
+      }, notice && notice.level));
       return;
     }
     if (!alertInfo || !alertInfo.agents) {
@@ -666,8 +747,9 @@
     var capName = document.createElement("span");
     capName.textContent = t("Agent accounts", "에이전트 계정");
     var sum = accountSummary(alertInfo), capSum = document.createElement("span");
-    capSum.textContent = sum.text;
-    capSum.style.color = sum.alert ? TONE.alert : "#B2B6BD";
+    capSum.textContent = notice ? noticeText(notice) : sum.text;
+    capSum.style.color = notice ? RING[notice.level].line : sum.alert ? TONE.alert : "#B2B6BD";
+    capSum.style.textAlign = "right";
     cap.appendChild(capName); cap.appendChild(capSum);
     accountsEl.appendChild(separator());
     accountsEl.appendChild(cap);
@@ -686,6 +768,7 @@
       "border:1px solid #465366;border-radius:14px;box-shadow:0 10px 20px -5px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.08);" +
       "padding:5px 0;max-height:calc(100dvh - 16px);overflow-y:auto;box-sizing:border-box;";
     m.appendChild(menuRow(t("Go to StationDesk", "StationDesk 홈"), "", function () { closeMenu(); go(); }));
+    m.appendChild(menuRow(t("Go back", "뒤로가기"), "", function () { closeMenu(); goBack(); }));
     m.appendChild(menuRow(t("Inbox · " + unreadCount + " unread", "받은 메시지 · 안 읽음 " + unreadCount), "", openInbox));
     accountsEl = null;
     // Rows fill in when the status poll answers; without polling the panel is the way in.
@@ -732,11 +815,31 @@
     if (modalEl) closeModal();
     else if (menuEl) closeMenu();
   });
+  var ROOT_KEY = "stationdesk:tab-root-v1";
+  var nav = window.navigation;
+  var bootEntries = nav && nav.entries ? nav.entries() : null;
+  if (bootEntries && bootEntries.length && history.length === bootEntries.length && bootEntries[0].key) {
+    try { sessionStorage.setItem(ROOT_KEY, bootEntries[0].key); } catch (_) {}
+  }
   var suppressClick = false, navigated = false;
+  window.addEventListener("pageshow", function () { navigated = false; });
   function go() {
     if (navigated) return;
     navigated = true;
     window.location.href = HUB;
+  }
+  function goBack() {
+    var cur = nav && nav.currentEntry;
+    var entries = nav && nav.entries ? nav.entries() : null;
+    var root = "";
+    try { root = sessionStorage.getItem(ROOT_KEY) || ""; } catch (_) {}
+    var atRoot = Boolean(cur && root && cur.key === root);
+    if (!atRoot && (entries ? nav.canGoBack || history.length > entries.length : history.length > 1)) {
+      history.back();
+      return;
+    }
+    window.close();
+    if (!window.closed && location.href !== HUB) go();
   }
   btn.addEventListener("click", function (e) {
     e.preventDefault();
@@ -800,6 +903,9 @@
     if (ALERT_URL) {
       pollAlert();
       setInterval(pollAlert, POLL_MS);
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden) pollAlert();
+      });
     }
   }
   window.addEventListener("stationdesk:messages-changed", pollUnread);

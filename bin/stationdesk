@@ -218,7 +218,15 @@ class Engine:
         The index is fetched first because a new build replaces the previous bundles."""
         self.company_fetch()
         catalog = Catalog(self.root)
-        row = catalog.apps()[app_id]
+        row = catalog.apps().get(app_id)
+        if row is None and self.load()['apps'].get(app_id, {}).get('origin') == 'company':
+            # The company withdrew the app; the box keeps running the bundle it has until its
+            # owner removes it (2026-11-30 sue-dev: quote-maker became one shared service).
+            print(f'{app_id}: 회사 목록에서 빠져 설치된 묶음을 그대로 다시 설치합니다. '
+                  f'필요 없으면 stationdesk remove {app_id}', file=sys.stderr)
+            return self.install(app_id)
+        if row is None:
+            raise KeyError(f'{app_id}: 회사 목록에 없는 앱입니다')
         name = f'{app_id}-{row["version"]}'
         if not re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name):
             raise ValueError(f'invalid bundle name: {name}')
@@ -381,12 +389,13 @@ class Engine:
                 continue
             content = source.read_text()
             if source.suffix == '.service':
+                # systemd restarts the unit; OnFailure reports every failed attempt and the
+                # card collector decides when that is worth a human's attention.
                 content += '\n[Unit]\nOnFailure=stationdesk-alarm@%n.service\n'
                 # A separate section also works when the template already has [Service].
                 content += '\n[Service]\n'
                 card = str(self.root / 'bin/stationdesk-card').replace('%', '%%')
-                content += (f'ExecStartPost=-{card} --group "unit:%n" --title "App unit active: %n" --resolves\n'
-                            f'ExecStopPost=-{card} --unit-result "%n"\n')
+                content += f'ExecStartPost=-{card} --group "unit:%n" --title "App unit active: %n" --resolves\n'
                 # Other apps appearing later must not rewrite or restart this unit.
                 own_port = 'STATIONDESK_PORT_' + app_id.upper().replace('-', '_')
                 for key, value in environment.items():
@@ -518,8 +527,7 @@ class Engine:
             '[Unit]\nDescription=StationDesk failed app %i\n'
             '[Service]\nType=oneshot\n'
             f'Environment="STATIONDESK_ROOT={self.root}"\n'
-            f'ExecStart={card} --group "unit:%i" --level urgent '
-            '--title "App unit failed: %i" --peek\n').encode())
+            f'ExecStart={card} --unit-result "%i"\n').encode())
 
     @staticmethod
     def check_remove(path):
@@ -628,6 +636,31 @@ class Engine:
                 return json.loads(result.stdout)
         return {}
 
+    def box_toml(self):
+        path = self.root / 'state/box.toml'
+        if not path.exists():
+            return {}
+        with path.open('rb') as stream:
+            return tomllib.load(stream)
+
+    def box_owners(self, box=None):
+        box = self.box_toml() if box is None else box
+        raw = box.get('owners')
+        if raw is None:
+            return ()
+        if not isinstance(raw, list):
+            raise ValueError('malformed state/box.toml owners: must be a list of strings')
+        result = []
+        seen = set()
+        for entry in raw:
+            if not isinstance(entry, str) or not entry.strip() or any(ch.isspace() or ord(ch) < 32 for ch in entry):
+                raise ValueError(f'malformed state/box.toml owners entry: {entry!r}')
+            key = entry.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(entry)
+        return tuple(result)
+
     def identity(self):
         status = self.tailscale_status()
         own = status.get('Self') or {}
@@ -637,11 +670,23 @@ class Engine:
             or own.get('LoginName', ''))
         fqdn = own.get('DNSName', '').rstrip('.')
         if not (owner and fqdn) and (self.root / 'state/box.toml').exists():
-            with (self.root / 'state/box.toml').open('rb') as stream:
-                box = tomllib.load(stream)
-            owner = owner or box.get('owner', '')
+            box = self.box_toml()
+            extra = self.box_owners(box)
+            owner = owner or box.get('owner', '') or (extra[0] if extra else '')
             fqdn = fqdn or box.get('fqdn', '')
         return owner, fqdn
+
+    def owners(self):
+        """Primary owner followed by any co-owners listed in state/box.toml `owners`."""
+        primary, _ = self.identity()
+        result = []
+        seen = set()
+        for entry in ((primary,) if primary else ()) + self.box_owners():
+            key = entry.lower()
+            if key not in seen:
+                seen.add(key)
+                result.append(entry)
+        return tuple(result)
 
     def on_tailnet(self):
         """Whether tailscale really has this box; identity()'s fqdn may come from box.toml."""
@@ -660,29 +705,40 @@ class Engine:
         return domain, tuple(read.get('apps') or ()) if domain else ()
 
     def render_site(self, apps):
-        owner, _ = self.identity()
-        if not owner:
+        owners = self.owners()
+        if not owners:
             raise ValueError('owner unavailable: log in to Tailscale or set state/box.toml owner')
         # JSON quoting is also valid for nginx quoted strings; escape nginx variables.
-        owner = json.dumps(owner).replace('$', r'\$')
+        quoted = [json.dumps(item).replace('$', r'\$') for item in owners]
         _, hub = self.app('hub')
         includes = '\n'.join(f'    include "{self.root}/nginx/apps.d/{app_id}.conf";'
                              for app_id in apps
                              if apps[app_id].get('kind') != 'link'
                              and list((self.app(app_id)[0] / 'nginx').glob('*.conf')))
-        site = Template((self.root / 'nginx/site.tmpl').read_text()).substitute(
-            OWNER=owner, ROOT=self.root, PORT=hub['port'], INCLUDES=includes)
         domain, readers = self.read_hook()
 
-        def gate(app_id):
-            owner_only = f'    if ($http_tailscale_user_login != {owner}) {{ return 403; }}\n'
-            if app_id not in readers:
-                return owner_only
-            # Owner, or one identity domain reading (GET/HEAD) through this app's serve port.
-            return (f'    set $stationdesk_denied "";\n'
-                    f'    if ($http_tailscale_user_login != {owner}) {{ set $stationdesk_denied 1; }}\n'
-                    f'    if ($stationdesk_reader = 1) {{ set $stationdesk_denied ""; }}\n'
-                    f'    if ($stationdesk_denied) {{ return 403; }}\n')
+        def gate(app_id, allow_read=True):
+            readable = allow_read and app_id in readers
+            if len(quoted) == 1:
+                if not readable:
+                    return f'    if ($http_tailscale_user_login != {quoted[0]}) {{ return 403; }}\n'
+                # Owner, or one identity domain reading (GET/HEAD) through this app's serve port.
+                return (f'    set $stationdesk_denied "";\n'
+                        f'    if ($http_tailscale_user_login != {quoted[0]}) {{ set $stationdesk_denied 1; }}\n'
+                        f'    if ($stationdesk_reader = 1) {{ set $stationdesk_denied ""; }}\n'
+                        f'    if ($stationdesk_denied) {{ return 403; }}\n')
+            # Exact string comparisons avoid nginx map hash-bucket size limits and leading `~` regexes.
+            lines = ['    set $stationdesk_denied 1;\n']
+            for item in quoted:
+                lines.append(f'    if ($http_tailscale_user_login = {item}) {{ set $stationdesk_denied ""; }}\n')
+            if readable:
+                lines.append('    if ($stationdesk_reader = 1) { set $stationdesk_denied ""; }\n')
+            lines.append('    if ($stationdesk_denied) { return 403; }\n')
+            return ''.join(lines)
+
+        hub_gate = gate('hub', allow_read=False).strip()
+        site = Template((self.root / 'nginx/site.tmpl').read_text()).substitute(
+            OWNER_GATE=hub_gate, ROOT=self.root, PORT=hub['port'], INCLUDES=includes)
         if readers:
             site = ('map "$http_tailscale_user_login:$request_method" $stationdesk_reader {\n'
                     '    default 0;\n'
@@ -710,6 +766,14 @@ class Engine:
         state = self.root / 'state'
         return (f'pid "{state}/nginx.pid";\nerror_log "{state}/nginx-error.log";\n'
                 'events {}\nhttp {\n    include /etc/nginx/mime.types;\n'
+                # Built-in and company app origins serve the same unversioned Porthole file.
+                '    map $uri $stationdesk_asset_expires {\n'
+                '        default off;\n'
+                '        /assets/porthole.js -1;\n'
+                '        /hub/assets/porthole.js -1;\n'
+                '        /stationdesk-porthole.js -1;\n'
+                '    }\n'
+                '    expires $stationdesk_asset_expires;\n'
                 "    log_format publish_views '$time_iso8601\\t$request_uri\\t$status\\t$http_user_agent';\n"
                 f'    access_log "{state}/nginx-access.log";\n'
                 f'    client_body_temp_path "{state}/client_temp";\n'
@@ -797,8 +861,11 @@ class Engine:
         selected.update({key: entry for key, entry in apps.items() if entry.get('repo') in repos})
         if not Catalog(self.root).enabled:
             company = []  # disconnected: company apps reinstall the bundle they have
-        result = self.batch('add', [key for key, entry in selected.items()
-                                    if entry.get('kind') != 'link' and key not in company])
+        # Installed apps reinstall from the folder their ledger names. `add` reads its argument
+        # as a source, so an ID there could resolve to a same-named folder in the caller's
+        # directory (2026-11-30 suri-dev: ~/notepad was cloned as a git URL).
+        result = self.batch('install', [key for key, entry in selected.items()
+                                        if entry.get('kind') != 'link' and key not in company])
         if company:
             result |= self.batch('company_add', company)
         # The engine itself may change with no app change; re-project so hub/nginx/facts follow it.
@@ -809,9 +876,17 @@ class Engine:
         apps = self.load()['apps']
         checked, failed = 0, 0
         owner, fqdn = self.identity()
+        owners = self.owners()
         fqdn = fqdn if self.on_tailnet() else ""  # HTTPS probes need the real tailnet, not a configured address
         tagged = bool((self.tailscale_status().get('Self') or {}).get('Tags'))
         status = ['-w', '%{http_code} %{url_effective}']
+
+        def owner_probes(prefix=''):
+            items = []
+            for index, login in enumerate(owners):
+                suffix = 'owner' if index == 0 else f'owner-{index + 1}'
+                items.append((f'{prefix}{suffix}', ['-H', f'Tailscale-User-Login: {login}'], '200'))
+            return items
 
         def answered(stdout, expected):
             """expected is a status code, or None for any response below 400 (curl -f)."""
@@ -833,7 +908,7 @@ class Engine:
             _, hub = self.app('hub')
             url = f'http://127.0.0.1:{hub["port"]}' + ('/' if app_id == 'hub' else f'/{app_id}/')
             for label, headers, expected in (
-                    ('owner', ['-H', f'Tailscale-User-Login: {owner}'], '200'),
+                    *owner_probes(),
                     ('other', ['-H', f'Tailscale-User-Login: {stranger}'], '403'),
                     ('anonymous', [], '403')):
                 probes.append((label, ['curl', '-sSL', '--max-time', '10', '-o', '/dev/null',
@@ -841,7 +916,7 @@ class Engine:
             if manifest.get('serve') and app_id != 'hub':
                 gate = f'http://127.0.0.1:{manifest["port"] + 1}/'
                 for label, headers, expected in (
-                        ('root-owner', ['-H', f'Tailscale-User-Login: {owner}'], '200'),
+                        *owner_probes('root-'),
                         ('root-other', ['-H', f'Tailscale-User-Login: {stranger}'], '403'),
                         ('root-anonymous', [], '403')):
                     # Follow redirects like the hub probe: Orca's root redirects the owner.
@@ -859,7 +934,7 @@ class Engine:
                 if endpoint.get('open'):
                     continue  # no owner gate to probe; the app's smoke checks what its fragment serves
                 for label, headers, expected in (
-                        ('owner', ['-H', f'Tailscale-User-Login: {owner}'], '200'),
+                        *owner_probes(),
                         ('other', ['-H', f'Tailscale-User-Login: {stranger}'], '403'),
                         ('anonymous', [], '403')):
                     probes.append((f'endpoint-{endpoint["https_port"]}-{label}',
@@ -999,7 +1074,8 @@ class Engine:
             tiles.append({'id': app_id, 'kind': 'app', 'origin': entry.get('origin', 'builtin'),
                           'label': manifest['label'], 'icon': icon,
                           'port': manifest['port'], 'serve': entry['serve'],
-                          'path': '/' if app_id == 'hub' or (entry['serve'] and app_id != 'publish') else f'/{app_id}/'})
+                          'path': '/' if app_id == 'hub' or (entry['serve'] and app_id != 'publish') else f'/{app_id}/',
+                          'tile': manifest.get('tile') is not False})
         destination = self.root / 'nginx/apps.d'
         destination.mkdir(parents=True, exist_ok=True)
         owned = {Path(a['path']).name for entry in apps.values()
@@ -1073,15 +1149,20 @@ class Engine:
             label = tile['label']
             entry = apps[app_id]
             hub_apps[app_id] = {'audience': 'owner', 'source_class': ('company' if entry.get('origin') == 'company' else 'link' if entry.get('kind') == 'link' else 'addon' if entry.get('origin', 'builtin') != 'builtin' else 'builtin'), 'link': entry.get('kind') == 'link', 'external': entry.get('kind') == 'link',
-                                'tile': {'label': label, 'path': tile.get('path', tile.get('url')), 'icon': own_icon,
-                                         'glyph': tile.get('glyph', ''), 'badge_url': tile.get('badge_url', '')}}
+                                'tile': ({'label': label, 'path': tile.get('path', tile.get('url')), 'icon': own_icon,
+                                          'glyph': tile.get('glyph', ''), 'badge_url': tile.get('badge_url', '')}
+                                         if tile.get('tile', True) else None)}
             if tile['serve'] and app_id not in ('hub', 'publish'):
                 hub_apps[app_id]['port'] = tile['serve']
         self.write(self.root / 'web/hub/__stationdesk-hub.json',
                    (json.dumps({'product': 'StationDesk', 'fqdn': fqdn, 'apps': hub_apps}, indent=2) + '\n').encode())
         owner, _ = self.identity()
+        owners = self.owners()
+        owner_meta = {'email': owner}
+        if len(owners) > 1:
+            owner_meta['owners'] = list(owners)
         self.write(self.root / 'web/hub/__owner.json',
-                   (json.dumps({'email': owner}) + '\n').encode())
+                   (json.dumps(owner_meta) + '\n').encode())
         self.box_facts(tiles)
         configure = self.root / 'agents/configure.py'
         if configure.exists():

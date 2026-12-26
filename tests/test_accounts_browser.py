@@ -27,12 +27,13 @@ def status(**overrides):
         agy=dict(id='agy', installed=True, logged_in=None, status='unsupported'))
     for agent, row in overrides.items():
         rows[agent] = rows[agent] | row
-    return dict(agents=list(rows.values()), known=['claude', 'codex'], needs_login=False, status='critical')
+    return dict(agents=list(rows.values()), known=['claude', 'codex'], needs_login=False, status='critical',
+                notice=dict(level='crit', kind='signed-out', agent='codex'))
 
 
 @unittest.skipIf(sync_playwright is None, 'Playwright is not installed')
 class AccountsBrowserTests(unittest.TestCase):
-    def open(self, browser, url, width=1280, account_panel=None, hub_url=None):
+    def open(self, browser, url, width=1280, account_panel=None, hub_url=None, session_scope=False):
         page = browser.new_page(viewport={'width': width, 'height': 860})
         state = dict(status=status(), actions=[], waiting=True)
         if account_panel:
@@ -57,7 +58,8 @@ class AccountsBrowserTests(unittest.TestCase):
                 path = 'accounts.html'
             elif path == 'app/':
                 hub = f' data-hub-url="{hub_url}"' if hub_url else ''
-                return request.fulfill(body=f'<body style="background:#0f141c"><script src="/assets/porthole.js"{hub}></script></body>',
+                scope = ' data-account-scope="session"' if session_scope else ''
+                return request.fulfill(body=f'<body style="background:#0f141c"><script src="/assets/porthole.js"{hub}{scope}></script></body>',
                                        content_type='text/html; charset=utf-8')
             elif path in ('', 'hub/'):
                 path = 'index.html'
@@ -223,13 +225,11 @@ class AccountsBrowserTests(unittest.TestCase):
         with sync_playwright() as p:
             browser = p.chromium.launch(args=['--no-sandbox'])
             page, state, errors = self.open(browser, 'https://station.test/app/', 390, '/p')
-            state['status'] |= dict(status='warning', account_alert=dict(
-                level='warn', reason='usage', use5h=None, use7d=91, reset5h=None,
-                reset7d='2026-11-09T04:59:59Z', thresholds=dict(warn5=78, crit5=88, warn7=88, crit7=93)))
-            state['status']['agents'][1] |= dict(logged_in=True, status='logged_in')
+            state['status']['notice'] = dict(level='warn', kind='quota', agent='claude', window='7d', use=91,
+                                             reset='2026-11-09T04:59:59Z')
             page.reload()
             porthole = page.locator('#stationdesk-porthole')
-            page.wait_for_function("document.getElementById('stationdesk-porthole').title.startsWith('Claude 주간 사용량 91%')")
+            page.get_by_role('button', name='Claude 주간 사용량 91%', exact=False).wait_for()
             porthole.click()
             reason = page.get_by_text('Claude 주간 사용량 91% · 11월 9일', exact=False)
             reason.wait_for()
@@ -237,7 +237,115 @@ class AccountsBrowserTests(unittest.TestCase):
             hint = page.get_by_text('경로만 복사', exact=False)
             self.assertEqual('rgb(178, 182, 189)', hint.evaluate('e => getComputedStyle(e).color'))
             self.assertEqual(0, page.get_by_text('에이전트 계정', exact=True).count())
+            porthole.hover()
+            self.assertIsNone(porthole.get_attribute('title'))
             self.shot(page, 'porthole-lit-reason')
+            del state['status']['account_panel']
+            state['status']['notice'] = dict(level='warn', kind='unknown', agent='claude')
+            page.reload()
+            porthole.click()
+            basic_reason = page.get_by_text('Claude 로그인 상태를 확인하지 못함', exact=True)
+            basic_reason.wait_for()
+            self.assertEqual('rgb(230, 179, 77)', basic_reason.evaluate('e => getComputedStyle(e).color'))
+            self.assertEqual([], errors)
+            browser.close()
+
+    def test_legacy_grade_does_not_create_a_browser_notice(self):
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--no-sandbox'])
+            page, state, errors = self.open(browser, 'https://station.test/app/', 390, '/p')
+            del state['status']['notice']
+            state['status']['account_alert'] = dict(level='crit', reason='usage', use7d=100)
+            page.reload()
+            porthole = page.locator('#stationdesk-porthole')
+            porthole.click()
+            page.get_by_role('button', name='구독 계정', exact=True).wait_for()
+            self.assertNotIn('100%', porthole.get_attribute('aria-label'))
+            self.assertNotIn('rgb(224, 90, 90)', porthole.evaluate('e => e.style.boxShadow'))
+            self.assertEqual([], errors)
+            browser.close()
+
+    def test_paseo_uses_only_the_focused_providers_notice(self):
+        # Switch focus while the menu stays open and the same HTTP response is cached.
+        spent = dict(level='crit', kind='quota', agent='codex', window='7d', use=100, exhausted=True)
+        low = dict(level='warn', kind='quota', agent='agy', group='GEMINI MODELS', window='7d', use=90)
+        red, yellow = 'rgb(224, 90, 90)', 'rgb(230, 179, 77)'
+        focus = """agent => {
+            if (agent) document.documentElement.dataset.stationdeskAccountAgent = agent;
+            else delete document.documentElement.dataset.stationdeskAccountAgent;
+            window.dispatchEvent(new Event('stationdesk:account-context-changed'));
+        }"""
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--no-sandbox'])
+            page, state, errors = self.open(browser, 'https://station.test/app/', 390, '/p', session_scope=True)
+            # A mixed-version backend may still send a box notice. A healthy Claude
+            # session must not inherit Codex 100%, even on its first render.
+            state['status'].update(notice=spent, notices=dict(codex=spent, agy=low))
+            page.reload()
+            porthole = page.locator('#stationdesk-porthole')
+            porthole.click()
+            menu = page.get_by_role('button', name='구독 계정', exact=False)
+            for agent, text, color in (
+                ('codex', 'Codex 주간 사용량 100%', red),
+                ('claude', None, None),
+                ('agy', 'agy Gemini 주간 사용량 90%', yellow),
+                ('unsupported-provider', None, None),
+                ('codex', 'Codex 주간 사용량 100%', red),
+                (None, None, None),
+            ):
+                with self.subTest(agent=agent):
+                    page.evaluate(focus, agent)
+                    if text:
+                        reason = menu.get_by_text(text, exact=True)
+                        reason.wait_for()
+                        self.assertEqual(color, reason.evaluate('e => getComputedStyle(e).color'))
+                        self.assertIn(color, porthole.evaluate('e => e.style.boxShadow'))
+                        self.assertIn(text, porthole.get_attribute('aria-label'))
+                    else:
+                        self.assertEqual('구독 계정', menu.inner_text())
+                        self.assertNotIn('사용량', porthole.get_attribute('aria-label'))
+                        self.assertNotIn(red, porthole.evaluate('e => e.style.boxShadow'))
+                        self.assertNotIn(yellow, porthole.evaluate('e => e.style.boxShadow'))
+            # Without the company panel Paseo keeps its single built-in row.
+            del state['status']['account_panel']
+            claude = dict(level='warn', kind='quota', agent='claude', window='7d', use=96)
+            state['status'].update(notice=None, notices=dict(claude=claude))
+            page.reload()
+            page.evaluate(focus, 'claude')
+            porthole.click()
+            built_in = page.get_by_role('button', name='에이전트 계정', exact=False)
+            built_in.wait_for()
+            self.assertEqual(0, page.get_by_text('1개 다시 로그인 필요', exact=True).count())
+            built_in.get_by_text('Claude 주간 사용량 96%', exact=True).wait_for()
+            built_in.click()
+            self.assertEqual(1, page.locator('iframe').count())
+            self.assertEqual([], errors)
+            browser.close()
+
+    def test_a_red_ring_names_a_spent_gemini_quota_and_a_dead_opencode_key(self):
+        # agy and OpenCode were never named: a red ring over them read as Claude usage.
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--no-sandbox'])
+            page, state, errors = self.open(browser, 'https://station.test/app/', 390, '/p')
+            state['status']['agents'][1] |= dict(logged_in=True, status='logged_in')
+            for notice, text in ((dict(level='crit', kind='quota', agent='agy', use=100, window='5h',
+                                       group='GEMINI MODELS', reset='2026-11-26T05:00:00Z'),
+                                  'agy Gemini 5시간 사용량 100% · 11월 26일'),
+                                 (dict(level='crit', kind='quota', agent='opencode', use=95, window='monthly'),
+                                  'OpenCode Go 월간 사용량 95%'),
+                                 (dict(level='crit', kind='key-expired', agent='opencode'),
+                                  'OpenCode Go 키 만료·구독 끊김 · 키 교체'),
+                                 (dict(level='crit', kind='signed-out', agent='agy'),
+                                  'agy (Gemini) 로그아웃됨 · 다시 로그인')):
+                with self.subTest(kind=notice['kind'], agent=notice['agent']):
+                    state['status']['notice'] = notice
+                    page.reload()
+                    page.get_by_role('button', name=text, exact=False).wait_for()
+                    page.locator('#stationdesk-porthole').click()
+                    # The menu re-renders on every poll, so wait on the live DOM, not one node.
+                    page.wait_for_function("""t => [...document.querySelectorAll('div')].some(e =>
+                        e.childElementCount === 0 && e.textContent.startsWith(t)
+                        && getComputedStyle(e).color === 'rgb(224, 90, 90)')""", arg=text)
             self.assertEqual([], errors)
             browser.close()
 
@@ -267,7 +375,7 @@ class AccountsBrowserTests(unittest.TestCase):
                     porthole.click()
                     menu = page.get_by_text('에이전트 계정', exact=True).locator('xpath=../..')
                     menu.get_by_text('Max · owner@example.com').wait_for()
-                    self.assertIn('1개 다시 로그인 필요', menu.inner_text())
+                    self.assertIn('Codex 로그아웃됨 · 다시 로그인', menu.inner_text())
                     self.shot(page, f'porthole-{width}')
 
                     # Opening the logout page signs nobody out; the click inside it does.
@@ -307,14 +415,25 @@ class AccountsBrowserTests(unittest.TestCase):
                     request.fulfill(body='<body><script src="/assets/porthole.js"></script></body>'
                                     if path == '' else '<body></body>', content_type='text/html')
             page.route('**/*', route)
+            page.add_init_script('''window.accountReads = 0;
+                const json = Response.prototype.json;
+                Response.prototype.json = async function () {
+                    const value = await json.call(this);
+                    if (this.url.endsWith('/accounts/status.json'))
+                        setTimeout(() => window.accountReads++, 0);
+                    return value;
+                };''')
             page.goto('https://station.test/')
             page.click('#stationdesk-porthole')
             secret = page.get_by_text('Secret drop', exact=True)
             menu = secret.locator('../../..')
             before = menu.bounding_box()['height']
-            for request in pending:
-                request.fulfill(json=status())
+            self.assertEqual(2, len(pending))
+            pending[1].fulfill(json=status() | dict(status='ok', notice=None))
             page.get_by_text('Claude Code', exact=True).wait_for()
+            pending[0].fulfill(json=status())
+            page.wait_for_function('window.accountReads === 2')
+            self.assertNotIn('signed out', page.locator('#stationdesk-porthole').get_attribute('aria-label'))
             page.wait_for_function("""() => {
                 const button = [...document.querySelectorAll('button')].find(b => b.textContent.startsWith('Secret drop'));
                 return button && button.parentElement.getBoundingClientRect().bottom <= innerHeight - 8;
@@ -330,6 +449,67 @@ class AccountsBrowserTests(unittest.TestCase):
             self.assertGreater(menu.evaluate('e => e.scrollHeight'), menu.evaluate('e => e.clientHeight'))
             secret.click()
             self.assertEqual(1, page.locator('iframe[src$="devterm/secret.html"]').count())
+            browser.close()
+
+    def test_panel_timeout_recovers_on_late_load_and_offers_retry(self):
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--no-sandbox'])
+            page = browser.new_page(viewport={'width': 1280, 'height': 800})
+            page.clock.install()
+            pending_panels = []
+            source = (WEB / 'assets/porthole.js').read_bytes()
+            def route(request):
+                path = request.request.url.split('://', 1)[1].split('/', 1)[1]
+                if path == 'accounts/status.json':
+                    request.fulfill(json=status() | dict(account_panel='/stationdesk-accounts/panel.html?p=accounts&embed=1'))
+                elif path == 'assets/porthole.js':
+                    request.fulfill(body=source, content_type='application/javascript; charset=utf-8')
+                elif path.startswith('stationdesk-accounts/panel.html'):
+                    pending_panels.append(request)
+                else:
+                    request.fulfill(body='<body><script src="/assets/porthole.js"></script></body>', content_type='text/html')
+            page.route('**/*', route)
+            page.goto('https://station.test/')
+            page.click('#stationdesk-porthole')
+            page.get_by_role('button', name='Subscription accounts', exact=False).click()
+            page.wait_for_function('document.querySelector("iframe") !== null')
+            self.assertEqual(1, len(pending_panels))
+            page.clock.fast_forward(12000)
+            note = page.get_by_text('The panel did not load within 12s:', exact=False)
+            note.wait_for()
+            retry = page.locator('button', has_text='Retry')
+            header_retry = page.locator('button[aria-label="Retry"]')
+            open_link = page.locator('a', has_text='Open in new tab')
+            self.assertTrue(retry.is_visible())
+            self.assertTrue(header_retry.is_visible())
+            self.assertEqual('https://station.test/stationdesk-accounts/panel.html?p=accounts',
+                             open_link.get_attribute('href'))
+            self.assertEqual('none', page.locator('iframe').evaluate('e => e.style.display'))
+            # Late 504 error still fires load, so header Retry must remain usable to recover.
+            pending_panels.pop(0).fulfill(status=504, body='<body>504 Gateway Timeout</body>', content_type='text/html')
+            page.frame_locator('iframe').get_by_text('504 Gateway Timeout').wait_for()
+            self.assertTrue(header_retry.is_visible())
+            with page.expect_request(lambda r: 'stationdesk-accounts/panel.html' in r.url):
+                header_retry.click()
+            self.assertEqual(1, len(pending_panels))
+            pending_panels.pop(0).fulfill(body='<body>Panel ready</body>', content_type='text/html')
+            page.frame_locator('iframe').get_by_text('Panel ready').wait_for()
+            self.assertEqual('', page.locator('iframe').evaluate('e => e.style.display'))
+            self.assertFalse(note.is_visible())
+            # Trigger timeout again by reopening and verifying timeout-note Retry issues a fresh request.
+            page.get_by_role('button', name='Close', exact=True).click()
+            page.click('#stationdesk-porthole')
+            page.get_by_role('button', name='Subscription accounts', exact=False).click()
+            page.wait_for_function('document.querySelector("iframe") !== null')
+            page.clock.fast_forward(12000)
+            retry.wait_for()
+            with page.expect_request(lambda r: 'stationdesk-accounts/panel.html' in r.url):
+                retry.click()
+            self.assertEqual(2, len(pending_panels))
+            pending_panels[-1].fulfill(body='<body>Retried panel</body>', content_type='text/html')
+            page.frame_locator('iframe').get_by_text('Retried panel').wait_for()
+            page.clock.fast_forward(12000)
+            self.assertFalse(note.is_visible())
             browser.close()
 
 

@@ -33,9 +33,9 @@ if (args[0] === 'models') {
     ['gemini-4-argon-medium', 'Gemini 4 Argon (Medium)'],
     ['gemini-4-argon-high', 'Gemini 4 Argon (High)'],
     ['gemini-4-argon-low', 'Gemini 4 Argon (Low)'],
-    ['gemini-3.8-flash-high', 'Gemini 3.8 Flash (High)'],
-    ['gemini-3.8-flash-medium', 'Gemini 3.8 Flash (Medium)'],
-    ['gemini-3.8-flash-low', 'Gemini 3.8 Flash (Low)'],
+    ['gemini-4-hydrogen-high', 'Gemini 4 Hydrogen (High)'],
+    ['gemini-4-hydrogen-medium', 'Gemini 4 Hydrogen (Medium)'],
+    ['gemini-4-hydrogen-low', 'Gemini 4 Hydrogen (Low)'],
     ['claude-opus-4-6-thinking', 'Claude Opus 4.6 (Thinking)'],
   ];
   process.stdout.write(rows.map(([id, label]) => `${id}\t${label}`).join('\n') + '\n');

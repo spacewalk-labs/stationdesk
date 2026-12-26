@@ -28,15 +28,18 @@ token in the `X-StationDesk-Publish-Token` header (rename with
   GET  <ingest>/list?owner= -> {ok, items:[{slug, owner, src, title, expiry, expired, mode}]}
   POST <ingest>/revoke      {slug, owner} -> {ok}
   POST <ingest>/set-expiry  {slug, owner, ttl_hours} -> {ok}
-Remote mode accepts only one open document; bundle files and password-gated
-publishing are local-target features and are rejected before ingest.
-The public URL shown to the user is `<base_url>/<slug>/`.
+Remote contract v1 supports file maps and password gates; legacy targets retain
+single-document publishing. Folder snapshots require remote v1.
+Public URLs use `<base_url>/<slug>/`, or `<base_url>/g/<slug>/` for gates.
 
 Design notes for the local target live in docs/design/publish-local-target.md.
 """
 import base64
+import ctypes
+import ctypes.util
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -51,7 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
-from html import unescape as html_unescape
+from html import entities as html_entities, escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -147,6 +150,7 @@ MAX_BUNDLE_DOCS = 50
 # an oversized publication fails here, before the upload, instead of after it.
 MAX_BUNDLE_TOTAL_BYTES = 320 * 1024 * 1024
 MAX_BUNDLE_MEMBER_BYTES = 256 * 1024 * 1024
+MAX_BUNDLE_FILES = 1024
 # A page with hundreds of downloads is a file server, not a document.
 MAX_BUNDLE_ATTACHMENTS = 100
 BUNDLE_PLAN_TTL_S = 10 * 60
@@ -154,12 +158,10 @@ MAX_BUNDLE_PLANS = 256
 _BUNDLE_PLANS = {}
 _BUNDLE_PLANS_LOCK = threading.Lock()
 
-# crypt was removed from Python 3.13. Use htpasswd's bcrypt implementation,
-# rather than embedding password hashing code in this service.
 GATED_DIR = os.path.expanduser(os.environ.get('STATIONDESK_PUBLISH_GATED_DIR', '/opt/stationdesk/share-gated'))
+# Keep STATIONDESK_PUBLISH_HTPASSWD_DIR so existing publish.env files keep working.
 HTPASSWD_DIR = os.path.expanduser(os.environ.get(
     'STATIONDESK_PUBLISH_HTPASSWD_DIR', '/opt/stationdesk/publish-gated-auth'))
-HTPASSWD_BIN = os.environ.get('STATIONDESK_PUBLISH_HTPASSWD_BIN', 'htpasswd')
 GATED_ENABLED = False
 GATED_DISABLED_REASON = ''
 
@@ -211,7 +213,7 @@ def _gated_storage_check():
     if any(_overlaps(HTPASSWD_DIR, root) for root in (ROOT, PUBLIC_DIR, GATED_DIR)):
         return 'htpasswd_dir overlaps a served or internal directory'
     for path, label, mode in ((GATED_DIR, 'gated_dir', 0o755),
-                              (HTPASSWD_DIR, 'htpasswd_dir', 0o755)):
+                              (HTPASSWD_DIR, 'htpasswd_dir', 0o700)):
         try:
             os.makedirs(path, mode=mode, exist_ok=True)
             os.chmod(path, mode)
@@ -223,11 +225,8 @@ def _gated_storage_check():
 
 
 if PUBLIC_MODE == 'local':
-    if not shutil.which(HTPASSWD_BIN):
-        GATED_DISABLED_REASON = f'htpasswd unavailable: {HTPASSWD_BIN}'
-    else:
-        GATED_DISABLED_REASON = _gated_storage_check()
-        GATED_ENABLED = not GATED_DISABLED_REASON
+    GATED_DISABLED_REASON = _gated_storage_check()
+    GATED_ENABLED = not GATED_DISABLED_REASON
 
 
 FUNNEL_PORT = os.environ.get('STATIONDESK_PUBLISH_FUNNEL_PORT', '')
@@ -375,11 +374,10 @@ def with_site_icon(html_bytes):
 def gated_available():
     """Can this box publish a gated document right now?
 
-    Local mode gates with this box's nginx, so the answer is about local storage
-    and htpasswd (computed at import). Remote mode does not own the gate at all —
-    the receiver does — so the answer is whatever the receiver says it supports.
-    The old code answered "local only" for both, which was a statement about who
-    wrote the code rather than about what the receiver can do."""
+    Local mode gates with this service's cookie check behind nginx auth_request,
+    so the answer is about local gated/credential storage (computed at import).
+    Remote mode does not own the gate at all — the receiver does — so the answer
+    is whatever the receiver says it supports."""
     if PUBLIC_MODE == 'local':
         return GATED_ENABLED
     return bool(PUBLIC_ENABLED and remote_supports('1', 'gated'))
@@ -387,7 +385,7 @@ def gated_available():
 
 def gated_unavailable_reason():
     if PUBLIC_MODE == 'local':
-        return GATED_DISABLED_REASON or 'htpasswd unavailable'
+        return GATED_DISABLED_REASON or 'gated storage unavailable'
     if not PUBLIC_ENABLED:
         return PUBLIC_DISABLED_REASON or 'external publishing is not configured'
     c = remote_contract()
@@ -609,6 +607,67 @@ def safe_resolve(name):
     return lexical
 
 
+def resolve_publish_folder(name):
+    """Resolve a folder named by a relative path below the share; leave file rules alone.
+
+    The name may pass through a symlink the owner placed in the share (as shared files
+    already do, e.g. slides/<id> -> ~/slides/<id>). What it reaches must not be the share
+    root or one of its ancestors; inside that folder build_folder_files() still rejects
+    anything that escapes it."""
+    if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+        raise ValueError('folder name must be a relative path below the share root')
+    parts = name.rstrip('/').split('/')
+    if name.startswith('/') or any(part in ('', '.', '..') for part in parts):
+        raise ValueError('folder name must be a relative path below the share root')
+    root = Path(ROOT).resolve()
+    folder = root.joinpath(*parts).resolve(strict=True)
+    if root.is_relative_to(folder):
+        raise ValueError('folder must not be the share root or contain it')
+    return folder if folder.is_dir() else None
+
+
+def build_folder_files(folder):
+    """Snapshot a self-contained tree without transforming any member bytes."""
+    files, total = {}, 0
+
+    def visit(directory, relative, ancestors, visible=True):
+        nonlocal total
+        real_dir = directory.resolve(strict=True)
+        if real_dir in ancestors:
+            raise ValueError(f'directory symlink cycle: {relative}')
+        for child in sorted(directory.iterdir()):
+            member = relative / child.name
+            real = child.resolve(strict=True)
+            if not real.is_relative_to(folder):
+                raise ValueError(f'path escapes publish folder: {member.as_posix()}')
+            include = visible and not child.name.startswith('.')
+            if child.is_dir():
+                visit(child, member, ancestors | {real_dir}, include)
+            elif include:
+                if not child.is_file():
+                    raise ValueError(f'not a regular file: {member.as_posix()}')
+                if len(files) >= MAX_BUNDLE_FILES:
+                    raise ValueError(f'too many files (>{MAX_BUNDLE_FILES})')
+                size = child.stat().st_size
+                if size > MAX_BUNDLE_MEMBER_BYTES:
+                    raise ValueError(f'per-file limit exceeded: {member.as_posix()}')
+                if total + size > MAX_BUNDLE_TOTAL_BYTES:
+                    raise ValueError(f'folder total size exceeds limit: {MAX_BUNDLE_TOTAL_BYTES} bytes')
+                with child.open('rb') as source:
+                    data = source.read(MAX_BUNDLE_MEMBER_BYTES + 1)
+                if len(data) > MAX_BUNDLE_MEMBER_BYTES:
+                    raise ValueError(f'per-file limit exceeded: {member.as_posix()}')
+                total += len(data)
+                if total > MAX_BUNDLE_TOTAL_BYTES:
+                    raise ValueError(f'folder total size exceeds limit: {MAX_BUNDLE_TOTAL_BYTES} bytes')
+                files[member.as_posix()] = data
+
+    visit(folder, Path(), set())
+    if 'index.html' not in files:
+        raise ValueError('folder publish requires index.html')
+    return files
+
+
 def unpublish(name):
     """Unlink a symlink (original preserved). Refuses direct files."""
     path = safe_resolve(name)
@@ -729,16 +788,10 @@ def repair_or_cleanup_all():
 
 # ==== external publish: self-contained snapshot + ingest push (pluggable) ====
 
-_RE_CSS = re.compile(r'<link\b[^>]*\brel=["\']?stylesheet["\']?[^>]*>', re.I)
-_RE_HREF = re.compile(r'\bhref=["\']([^"\']+)["\']', re.I)
-_RE_JS = re.compile(r'<script\b([^>]*)\bsrc=["\']([^"\']+)["\']([^>]*)>\s*</script>', re.I)
-_RE_IMG = re.compile(r'(<img\b[^>]*\bsrc=)["\']([^"\']+)["\']', re.I)
 _RE_TITLE = re.compile(r'<title>([^<]*)</title>', re.I)
 _TITLE_SCAN_CHARS = 262_144
 _RE_SCHEME = re.compile(r'^[a-z]+:', re.I)
-# Non-greedy so each comment ends at its own '-->'. Unterminated comments run to
-# end of document, which is also how browsers treat them.
-_RE_COMMENT = re.compile(r'<!--.*?(?:-->|\Z)', re.S)
+
 
 
 class _HeadTitleParser(HTMLParser):
@@ -853,20 +906,34 @@ def read_title_meta(name):
 
 
 def _resolve_share_file(ref, base_dir):
-    """Resolve assets using the same /_assets/ alias as the document nginx."""
-    ref = ref.split('#', 1)[0].split('?', 1)[0]
-    if not ref or _RE_SCHEME.match(ref) or ref.startswith('//'):
+    """Resolve assets using the same /_assets/ alias as the document nginx.
+
+    Expects `ref` with HTML character references already decoded.
+    """
+    ref = (ref or '').split('#', 1)[0].split('?', 1)[0]
+    if not ref or '\0' in ref or _RE_SCHEME.match(ref) or ref.startswith('//'):
         return None, 'external'
+    if ref.endswith('/'):
+        return None, 'not a file'
     assets = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'share-docs', 'assets')
-    root = assets if ref.startswith('/_assets/') else ROOT
-    if ref.startswith('/_assets/'):
-        cand = os.path.join(assets, ref[len('/_assets/'):])
-        if not os.path.exists(cand):  # same fallback as nginx: the share's own _assets/
-            root, cand = ROOT, os.path.join(ROOT, ref.lstrip('/'))
-    else:
-        cand = os.path.join(ROOT, ref.lstrip('/')) if ref.startswith('/') else os.path.join(base_dir, ref)
-        if not ref.startswith('/') and Path(base_dir).resolve().is_relative_to(Path(assets).resolve()):
-            root = assets
+
+    def _candidate(raw):
+        root = assets if raw.startswith('/_assets/') else ROOT
+        if raw.startswith('/_assets/'):
+            cand = os.path.join(assets, raw[len('/_assets/'):])
+            if not os.path.exists(cand):  # same fallback as nginx: the share's own _assets/
+                root, cand = ROOT, os.path.join(ROOT, raw.lstrip('/'))
+        else:
+            cand = os.path.join(ROOT, raw.lstrip('/')) if raw.startswith('/') else os.path.join(base_dir, raw)
+            if not raw.startswith('/') and Path(base_dir).resolve().is_relative_to(Path(assets).resolve()):
+                root = assets
+        return root, cand
+
+    root, cand = _candidate(ref)
+    if not os.path.exists(cand) and '%' in ref:
+        unquoted = urllib.parse.unquote(ref)
+        if unquoted and '\0' not in unquoted and not _RE_SCHEME.match(unquoted) and not unquoted.startswith('//'):
+            root, cand = _candidate(unquoted)
     real = os.path.realpath(cand)
     if not (real == os.path.realpath(root) or real.startswith(os.path.realpath(root) + os.sep)):
         return None, 'outside share dir'
@@ -891,34 +958,283 @@ def _guess_ctype(path):
             '.gif': 'image/gif', '.svg': 'image/svg+xml', '.webp': 'image/webp'}.get(ext, 'image/png')
 
 
-def _sub_outside_comments(rx, repl, html):
-    """Apply rx.sub(repl, ...) to everything EXCEPT HTML comment regions.
+_HTML_WS = ' \t\n\r\f'
+_RE_HTML_WS = re.compile(r'[ \t\n\r\f]+')
+_RAWTEXT_TAGS = frozenset({'style', 'iframe', 'xmp', 'noembed', 'noframes'})
+_RCDATA_TAGS = frozenset({'title', 'textarea'})
+_FOREIGN_ROOT_TAGS = frozenset({'svg', 'math'})
+_JS_MIME_TYPES = frozenset({
+    'application/ecmascript', 'application/javascript', 'application/x-ecmascript',
+    'application/x-javascript', 'text/ecmascript', 'text/javascript',
+    'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2',
+    'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5',
+    'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript',
+})
+_RE_CHARREF = re.compile(r'&(?:#(?:[xX][0-9a-fA-F]+|[0-9]+);?|[a-zA-Z][a-zA-Z0-9]*;?)')
+_MAX_HTML5_ENTITY_LEN = max(len(k) for k in html_entities.html5)
+_RE_COMMENT_END = re.compile(r'--!?>')
+_RE_SCRIPT_TOKEN = re.compile(r'<!---?>|<!--|-->|<(/?)script(?=[\t\n\f\r />])', re.I | re.A)
 
-    An author who comments a reference out has said "do not publish this". A plain
-    regex pass over the whole document does not hear that: `<!-- <img
-    src="/secret.png"> -->` gets read off disk and written back as a base64 data
-    URI, so the bytes ship inside the public page while the page still looks like
-    it has nothing there. Comments are skipped verbatim instead."""
-    out, pos = [], 0
-    for m in _RE_COMMENT.finditer(html):
-        out.append(rx.sub(repl, html[pos:m.start()]))
-        out.append(m.group(0))
-        pos = m.end()
-    out.append(rx.sub(repl, html[pos:]))
+
+def _unescape_html_attr(value):
+    """Decode HTML5 character references in an attribute value (WHATWG §13.2.5.73)."""
+    if '&' not in value:
+        return value
+    out, pos, n = [], 0, len(value)
+    for m in _RE_CHARREF.finditer(value):
+        s, e = m.start(), m.end()
+        if s < pos:
+            continue
+        tok = m.group(0)
+        if tok[1] == '#':
+            out.append(value[pos:s])
+            out.append(html_unescape(tok))
+            pos = e
+            continue
+        name = tok[1:]
+        for k in range(min(len(name), _MAX_HTML5_ENTITY_LEN), 0, -1):
+            cand = name[:k]
+            if cand in html_entities.html5:
+                end = s + 1 + k
+                if (not cand.endswith(';') and end < n
+                        and (value[end] == '=' or (value[end].isascii() and value[end].isalnum()))):
+                    continue
+                out.append(value[pos:s])
+                out.append(html_entities.html5[cand])
+                pos = end
+                break
+    out.append(value[pos:])
     return ''.join(out)
 
 
-def bundle_single_file(name):
-    """Inline a published HTML page's local css/js/img into ONE self-contained
-    file (read from disk — gate-safe, no HTTP self-fetch). External refs stay.
-    Returns (title, html_bytes, warnings).
+def _consume_rawtext(html, start, tag_name):
+    """Advance past the matching closing tag of a rawtext/RCDATA element."""
+    n = len(html)
+    tlen = len(tag_name)
+    pos = start
+    while pos < n:
+        idx = html.find('</', pos)
+        if idx < 0:
+            return n
+        name_end = idx + 2 + tlen
+        seg = html[idx + 2:name_end]
+        if (seg.isascii() and seg.lower() == tag_name
+                and (name_end >= n or html[name_end] in _HTML_WS or html[name_end] in '/>')):
+            gt = html.find('>', name_end)
+            return gt + 1 if gt >= 0 else n
+        pos = idx + 2
+    return n
 
-    `warnings` names every LOCAL asset that could not be inlined. Those used to be
-    dropped: the tag was left pointing at a path that exists only on this box, so
-    the published page came out referencing an asset the public host has never
-    heard of and rendered unstyled — with nothing logged, nothing returned, and no
-    way for the operator to tell a plain page from a broken one. Refs that are
-    external on purpose (http(s), protocol-relative) are not warnings."""
+
+def _consume_script(html, start):
+    """Advance past </script> respecting HTML5 script escaped and double-escaped states."""
+    n = len(html)
+    state = 0  # 0=plain, 1=escaped (<!--), 2=double-escaped (<!-- ... <script)
+    for m in _RE_SCRIPT_TOKEN.finditer(html, start):
+        tok = m.group(0)
+        if tok == '<!--':
+            if state == 0:
+                state = 1
+        elif tok == '-->':
+            if state in (1, 2):
+                state = 0
+        elif tok.startswith('<!--'):
+            # <!--> or <!---> stays in plain state
+            continue
+        elif m.group(1) == '/':
+            if state == 2:
+                state = 1
+            else:
+                gt = html.find('>', m.end())
+                return m.start(), (gt + 1 if gt >= 0 else n), gt >= 0
+        else:
+            if state == 1:
+                state = 2
+    return n, n, False
+
+
+def _scan_html_assets(html):
+    """Single-pass HTML5 tokenizer returning browser-active asset replacement spans.
+
+    Each span is (start, end, kind, payload):
+    - ('img', decoded_src): span covers the first src=... attribute of <img>.
+    - ('css', decoded_href): span covers the <link rel="stylesheet"> start tag.
+    - ('js', (decoded_src, is_module)): span covers empty <script src>...</script>.
+    """
+    n = len(html)
+    i = 0
+    foreign_depth = 0
+    spans = []
+    while i < n:
+        i = html.find('<', i)
+        if i < 0:
+            break
+        if html.startswith('<!--', i):
+            if html.startswith('<!-->', i):
+                i += 5
+            elif html.startswith('<!--->', i):
+                i += 6
+            else:
+                m = _RE_COMMENT_END.search(html, i + 4)
+                i = m.end() if m else n
+            continue
+        if foreign_depth > 0 and html.startswith('<![CDATA[', i):
+            end = html.find(']]>', i + 9)
+            i = end + 3 if end >= 0 else n
+            continue
+        if i + 1 >= n:
+            break
+        nxt = html[i + 1]
+        if nxt == '/':
+            j = i + 2
+            while j < n and html[j] not in _HTML_WS and html[j] not in '/>':
+                j += 1
+            if foreign_depth > 0 and html[i + 2:j].lower() in _FOREIGN_ROOT_TAGS:
+                foreign_depth -= 1
+            gt = html.find('>', j)
+            i = gt + 1 if gt >= 0 else n
+            continue
+        if nxt in '!?':
+            gt = html.find('>', i + 2)
+            i = gt + 1 if gt >= 0 else n
+            continue
+        if not (nxt.isascii() and nxt.isalpha()):
+            i += 1
+            continue
+        tag_start = i
+        j = i + 2
+        while j < n and html[j] not in _HTML_WS and html[j] not in '/>':
+            j += 1
+        tag_name = html[i + 1:j].lower()
+        attrs = {}
+        tag_end = None
+        while j < n:
+            while j < n and html[j] in _HTML_WS:
+                j += 1
+            if j >= n:
+                break
+            ch = html[j]
+            if ch == '>':
+                tag_end = j + 1
+                break
+            if ch == '/':
+                j += 1
+                if j < n and html[j] == '>':
+                    tag_end = j + 1
+                    break
+                continue
+            # HTML5 before-attribute-name: '=' starts an attribute name (e.g. '=href').
+            attr_start = j
+            j += 1
+            while j < n and html[j] not in _HTML_WS and html[j] not in '=/>':
+                j += 1
+            attr_name = html[attr_start:j].lower()
+            name_end = j
+            while j < n and html[j] in _HTML_WS:
+                j += 1
+            if j < n and html[j] == '=':
+                j += 1
+                while j < n and html[j] in _HTML_WS:
+                    j += 1
+                if j >= n:
+                    break
+                if html[j] in ('"', "'"):
+                    q = html[j]
+                    v_start = j + 1
+                    v_end = html.find(q, v_start)
+                    if v_end < 0:
+                        break
+                    val = _unescape_html_attr(html[v_start:v_end])
+                    j = v_end + 1
+                    attr_end = j
+                elif html[j] == '>':
+                    val = ''
+                    attr_end = j
+                    if attr_name not in attrs:
+                        attrs[attr_name] = (attr_start, attr_end, val)
+                    tag_end = j + 1
+                    break
+                else:
+                    v_start = j
+                    while j < n and html[j] not in _HTML_WS and html[j] != '>':
+                        j += 1
+                    val = _unescape_html_attr(html[v_start:j])
+                    attr_end = j
+            else:
+                val = ''
+                attr_end = name_end
+            if attr_name not in attrs:
+                attrs[attr_name] = (attr_start, attr_end, val)
+        if tag_end is None:
+            break
+        i = tag_end
+        if tag_name in _FOREIGN_ROOT_TAGS and not html[tag_end - 2:tag_end] == '/>':
+            foreign_depth += 1
+        elif tag_name in _RAWTEXT_TAGS or tag_name in _RCDATA_TAGS:
+            i = _consume_rawtext(html, i, tag_name)
+        elif tag_name == 'script':
+            body_end, after_close, has_close = _consume_script(html, i)
+            raw_type = attrs['type'][2].strip(_HTML_WS).lower() if 'type' in attrs else ''
+            is_module = raw_type == 'module'
+            is_exec_js = (not raw_type or is_module
+                          or raw_type.split(';', 1)[0].strip(_HTML_WS) in _JS_MIME_TYPES)
+            if (has_close and is_exec_js and 'src' in attrs and attrs['src'][2]
+                    and 'integrity' not in attrs
+                    and not html[i:body_end].strip(_HTML_WS)):
+                spans.append((tag_start, after_close, 'js', (attrs['src'][2], is_module)))
+            i = after_close
+        elif tag_name == 'img':
+            if 'src' in attrs and attrs['src'][2]:
+                attr_start, attr_end, val = attrs['src']
+                spans.append((attr_start, attr_end, 'img', val))
+        elif tag_name == 'link':
+            rel_val = attrs['rel'][2] if 'rel' in attrs else ''
+            rel_tokens = set(_RE_HTML_WS.split(rel_val.lower())) if rel_val else set()
+            if ('stylesheet' in rel_tokens and 'alternate' not in rel_tokens
+                    and 'integrity' not in attrs
+                    and 'href' in attrs and attrs['href'][2]):
+                spans.append((tag_start, tag_end, 'css', attrs['href'][2]))
+    return spans
+
+
+def _image_member_name(real, files, reserved=()):
+    """Choose a flat, collision-free snapshot member name for an extracted image.
+
+    Top-level share files keep their basename when free so `<a href="x.jpg"><img src="x.jpg">`
+    shares one entry with add_attachments(). Nested or colliding paths get a deterministic
+    hashed basename so _files_valid and _local_ingest's flat-directory invariant hold.
+    """
+    base = os.path.basename(real)
+    real_root = os.path.realpath(ROOT)
+    top_path = safe_resolve(base)
+    if (os.path.dirname(real) == real_root and top_path is not None
+            and os.path.realpath(top_path) == real
+            and not base.startswith('.') and not base.lower().endswith(('.html', '.htm'))
+            and base not in reserved and base not in files):
+        return base
+    stem, ext = os.path.splitext(base)
+    safe_stem = re.sub(r'[^A-Za-z0-9._-]+', '-', stem).strip('.-')[:48] or 'img'
+    safe_ext = (ext.lower() if re.fullmatch(r'\.[a-z0-9]{1,8}', ext.lower())
+                and ext.lower() not in ('.html', '.htm') else '.bin')
+    digest = hashlib.sha256(real.encode('utf-8')).hexdigest()[:8]
+    cand = f'{safe_stem}-{digest}{safe_ext}'
+    seq = 2
+    while cand in files or cand in reserved:
+        cand = f'{safe_stem}-{digest}-{seq}{safe_ext}'
+        seq += 1
+    return cand
+
+
+def bundle_single_file(name, *, files=None, image_map=None, reserved=(), max_total=None, page_images=None):
+    """Bundle a published HTML page's local css/js (inlined) and local images.
+
+    When `files` is None (legacy v0 single-file contract and direct unit calls),
+    images are inlined as base64 data URIs. When `files` is a dict (local snapshots
+    and contract v1), local `<img src>` files are added to `files` as separate binary
+    members and rewritten to relative slug URLs so multi-MB base64 blobs do not block
+    HTML parsing or module scripts at `</body>`.
+    Returns (title, html_bytes, warnings).
+    """
     path = safe_resolve(name)
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(name)
@@ -926,6 +1242,9 @@ def bundle_single_file(name):
     with open(path, 'r', encoding='utf-8', errors='replace') as fh:
         html = fh.read()
     warnings = []
+    if files is not None and image_map is None:
+        image_map = {}
+    running_total = sum(len(v) for v in files.values()) if files is not None else 0
 
     def _note(kind, ref, err):
         # 'external' is the intended case, not a failure: those refs are meant to
@@ -933,41 +1252,83 @@ def bundle_single_file(name):
         if err and err != 'external':
             warnings.append(f'{kind} not inlined ({err}): {ref}')
 
-    def _css(m):
-        hm = _RE_HREF.search(m.group(0))
-        if not hm:
-            return m.group(0)
-        data, err = _read_share_file(hm.group(1), base_dir)
+    def _css(ref, raw):
+        data, err = _read_share_file(ref, base_dir)
         if data is None:
-            _note('stylesheet', hm.group(1), err)
-            return m.group(0)
+            _note('stylesheet', ref, err)
+            return raw
         css = data.decode('utf-8', 'replace').replace('</style', '<\\/style')
         return '<style>\n' + css + '\n</style>'
 
-    def _js(m):
-        pre, ref, post = m.group(1), m.group(2), m.group(3)
+    def _js(ref, is_module, raw):
         data, err = _read_share_file(ref, base_dir)
         if data is None:
             _note('script', ref, err)
-            return m.group(0)
-        typ = ' type="module"' if 'module' in (pre + post) else ''
+            return raw
+        typ = ' type="module"' if is_module else ''
         js = data.decode('utf-8', 'replace').replace('</script', '<\\/script')
         return '<script' + typ + '>\n' + js + '\n</script>'
 
-    def _img(m):
-        pre, ref = m.group(1), m.group(2)
-        data, err = _read_share_file(ref, base_dir)
-        if data is None:
+    def _img(ref, raw):
+        nonlocal running_total
+        if files is None:
+            data, err = _read_share_file(ref, base_dir)
+            if data is None:
+                _note('image', ref, err)
+                return raw
+            b = os.path.join(base_dir, ref) if not ref.startswith('/') else os.path.join(ROOT, ref.lstrip('/'))
+            return 'src="data:' + _guess_ctype(b) + ';base64,' + base64.b64encode(data).decode('ascii') + '"'
+        real, err = _resolve_share_file(ref, base_dir)
+        if err:
             _note('image', ref, err)
-            return m.group(0)
-        b = os.path.join(base_dir, ref) if not ref.startswith('/') else os.path.join(ROOT, ref.lstrip('/'))
-        return pre + '"data:' + _guess_ctype(b) + ';base64,' + base64.b64encode(data).decode('ascii') + '"'
+            return raw
+        member = image_map.get(real)
+        if member is None:
+            try:
+                if not os.path.isfile(real):
+                    _note('image', ref, f'[Errno 2] No such file or directory: {real!r}')
+                    return raw
+                size = os.path.getsize(real)
+            except OSError as exc:
+                _note('image', ref, str(exc))
+                return raw
+            if size > MAX_BUNDLE_MEMBER_BYTES:
+                raise BundleValidationError(
+                    f'image {ref} exceeds the per-file limit: {size} > {MAX_BUNDLE_MEMBER_BYTES}')
+            if max_total is not None and running_total + size > max_total:
+                raise BundleValidationError(
+                    f'publication total size exceeds limit: {running_total + size} > {max_total}')
+            try:
+                with open(real, 'rb') as fh:
+                    data = fh.read()
+            except OSError as exc:
+                _note('image', ref, str(exc))
+                return raw
+            running_total += len(data)
+            if max_total is not None and running_total > max_total:
+                raise BundleValidationError(
+                    f'publication total size exceeds limit: {running_total} > {max_total}')
+            member = _image_member_name(real, files, reserved)
+            files[member] = data
+            image_map[real] = member
+        if page_images is not None:
+            page_images.append(member)
+        return 'src="' + urllib.parse.quote(member) + '"'
 
-    html = _sub_outside_comments(_RE_JS, _js, html)
-    html = _sub_outside_comments(_RE_IMG, _img, html)
-    # CSS documentation can contain example <script src=...> tags. Insert it
-    # after scanning HTML assets so those examples are not treated as page tags.
-    html = _sub_outside_comments(_RE_CSS, _css, html)
+    out, pos = [], 0
+    for start, end, kind, payload in _scan_html_assets(html):
+        out.append(html[pos:start])
+        chunk = html[start:end]
+        if kind == 'img':
+            out.append(_img(payload, chunk))
+        elif kind == 'css':
+            out.append(_css(payload, chunk))
+        else:
+            src, is_module = payload
+            out.append(_js(src, is_module, chunk))
+        pos = end
+    out.append(html[pos:])
+    html = ''.join(out)
     tm = _RE_TITLE.search(html)
     return (tm.group(1).strip() if tm else name), html.encode('utf-8'), warnings
 
@@ -1135,7 +1496,7 @@ def _attachment_target(ref, current):
     return path if resolved and os.path.isfile(resolved) else None
 
 
-def add_attachments(files):
+def add_attachments(files, image_map=None):
     """Carry the share-dir files the HTML members link to (MP4, PDF, ZIP...).
 
     Without this a download link on a published page is a 404: only HTML used to
@@ -1145,6 +1506,7 @@ def add_attachments(files):
     added = []
     limit = LOCAL_MAX_BYTES if PUBLIC_MODE == 'local' else MAX_BUNDLE_TOTAL_BYTES
     total = sum(len(data) for data in files.values())
+    base_dir = os.path.normpath(ROOT)
     for member in [m for m in files if m.lower().endswith(('.html', '.htm'))]:
         html = files[member].decode('utf-8', 'replace')
         parser = _AnchorParser(html)
@@ -1154,6 +1516,12 @@ def add_attachments(files):
         for anchor in parser.anchors:
             target = _attachment_target(anchor['ref'], member)
             if not target:
+                if image_map:
+                    real, err = _resolve_share_file(html_unescape(anchor['ref']), base_dir)
+                    if not err and real in image_map:
+                        parsed = urllib.parse.urlsplit(html_unescape(anchor['ref']))
+                        suffix = (('?' + parsed.query) if parsed.query else '') + (('#' + parsed.fragment) if parsed.fragment else '')
+                        replacements.append((anchor['start'], anchor['end'], urllib.parse.quote(image_map[real]) + suffix))
                 continue
             if target not in files:
                 if len(added) >= MAX_BUNDLE_ATTACHMENTS:
@@ -1171,6 +1539,8 @@ def add_attachments(files):
                     raise BundleValidationError(f'publication total size exceeds limit: {total} > {limit}')
                 with open(path, 'rb') as fh:
                     files[target] = fh.read()
+                added.append(target)
+            elif (not image_map or os.path.realpath(safe_resolve(target)) not in image_map) and target not in added:
                 added.append(target)
             parsed = urllib.parse.urlsplit(html_unescape(anchor['ref']))
             suffix = (('?' + parsed.query) if parsed.query else '') + (('#' + parsed.fragment) if parsed.fragment else '')
@@ -1288,7 +1658,7 @@ def plan_bundle(entry, max_docs=MAX_BUNDLE_DOCS, owner=''):
                   'unsupported': list(dict.fromkeys(unsupported)), 'warnings': _warnings}
 
 
-def build_bundle_files(entry, docs, include_integrity=False):
+def build_bundle_files(entry, docs, include_integrity=False, image_map=None):
     """Build approved documents into a slug-local files map from disk."""
     names = list(dict.fromkeys([entry] + [doc for doc in docs if doc != entry]))
     if len(names) > MAX_BUNDLE_DOCS:
@@ -1299,28 +1669,40 @@ def build_bundle_files(entry, docs, include_integrity=False):
         if not safe_resolve(name) or not os.path.isfile(safe_resolve(name)):
             raise BundleValidationError(f'not found: {name}')
     link_map = {name: ('./' if name == entry else name) for name in names}
-    files, warnings, integrity, total = {}, [], {}, 0
+    limit = LOCAL_MAX_BYTES if PUBLIC_MODE == 'local' else MAX_BUNDLE_TOTAL_BYTES
+    reserved = {'index.html', INDEXABLE} | {name for name in names if name != entry}
+    files, warnings, integrity = {}, [], {}
+    if image_map is None:
+        image_map = {}
     entry_title = entry
     for name in names:
-        # Hash the exact artifact that is about to be written; a second read only creates a race.
-        title, html_bytes, asset_warnings = bundle_single_file(name)
-        warnings.extend(f'{name}: {w}' for w in asset_warnings)
-        digest = hashlib.sha256(html_bytes).hexdigest()
-        html, dangling, unsupported = _rewrite_bundle_anchors(
-            html_bytes.decode('utf-8', 'replace'), name, link_map)
-        data = html.encode('utf-8')
         member = 'index.html' if name == entry else name
         if member in files:
             raise BundleValidationError(
                 f'bundle member name collides with the entry page: {member}')
+        # Hash the exact page + extracted image bytes about to be written; a second read only creates a race.
+        page_images = []
+        title, html_bytes, asset_warnings = bundle_single_file(
+            name, files=files, image_map=image_map, reserved=reserved,
+            max_total=limit, page_images=page_images)
+        warnings.extend(f'{name}: {w}' for w in asset_warnings)
+        hasher = hashlib.sha256(html_bytes)
+        for img_member in page_images:
+            hasher.update(b'\0')
+            hasher.update(img_member.encode('utf-8'))
+            hasher.update(b'\0')
+            hasher.update(hashlib.sha256(files[img_member]).digest())
+        digest = hasher.hexdigest()
+        html, dangling, unsupported = _rewrite_bundle_anchors(
+            html_bytes.decode('utf-8', 'replace'), name, link_map)
+        data = html.encode('utf-8')
         files[member] = data
-        total += len(data)
         integrity[name] = {'title': title, 'digest': digest}
         warnings.extend(f'{name}: link outside bundle: {target}' for target in dangling)
         warnings.extend(f'{name}: unsupported subdirectory link: {target}' for target in unsupported)
         if name == entry:
             entry_title = title
-    limit = LOCAL_MAX_BYTES if PUBLIC_MODE == 'local' else MAX_BUNDLE_TOTAL_BYTES
+    total = sum(len(v) for v in files.values())
     if total > limit:
         raise BundleValidationError(f'bundle total size exceeds limit: {total} > {limit}')
     if include_integrity:
@@ -1645,7 +2027,7 @@ def _reconcile(state, now):
                 # A manually removed gated directory must not strand a valid
                 # credential that can no longer be reached through state APIs.
                 try:
-                    _update_htpasswd(slug, None)
+                    _update_gate_auth(slug, None)
                 except Exception as exc:
                     # A missing/unwritable optional gate must not block open reconciliation;
                     # retain this item so a later sweep can retry credential cleanup.
@@ -1660,12 +2042,16 @@ def _reconcile(state, now):
         auth_files = os.listdir(HTPASSWD_DIR)
     except OSError:
         auth_files = []
+    auth_names = set(auth_files)
     for name in auth_files:
-        if not name.endswith('.htpasswd'):
+        suffix = next((ext for ext in ('.gate', '.htpasswd') if name.endswith(ext)), '')
+        if not suffix:
             continue
-        slug = name[:-len('.htpasswd')]
+        slug = name[:-len(suffix)]
         item = items.get(slug)
-        if (not _RE_SLUG.match(slug) or slug not in known_gated_before or not item
+        superseded = suffix == '.htpasswd' and (slug + '.gate') in auth_names
+        if (superseded or not _RE_SLUG.match(slug)
+                or slug not in known_gated_before or not item
                 or item.get('mode', 'open') != 'gated'):
             path = os.path.join(HTPASSWD_DIR, name)
             try:
@@ -1689,13 +2075,13 @@ def _sweep(state, now):
             # unexpectedly non-flat and cannot be safely removed.
             if mode == 'gated':
                 try:
-                    _update_htpasswd(slug, None)
+                    _update_gate_auth(slug, None)
                 except Exception as exc:
                     sys.stderr.write(f'[stationdesk-publish] cannot remove credential for {slug}: {exc}\n')
             continue
         if mode == 'gated':
             try:
-                _update_htpasswd(slug, None)
+                _update_gate_auth(slug, None)
             except Exception as exc:
                 # Keep state when credential cleanup fails so the next sweep retries it.
                 sys.stderr.write(f'[stationdesk-publish] cannot remove credential for {slug}: {exc}\n')
@@ -1722,53 +2108,337 @@ def _files_valid(files):
     if not isinstance(files, dict) or not files:
         return False
     return all(isinstance(name, str) and name and '/' not in name and '\\' not in name
-               and name != '.' and not name.startswith('.') and isinstance(data, bytes)
+               and name not in ('.', '__gate') and not name.startswith('.') and isinstance(data, bytes)
                for name, data in files.items())
 
 
-def _htpasswd_hash(slug, password):
-    """Ask htpasswd for bcrypt via stdin, so the password is not in argv."""
+_GATE_SCRYPT_N = 16384
+_GATE_SCRYPT_R = 8
+_GATE_SCRYPT_P = 1
+_GATE_COOKIE_TTL = 24 * 3600
+_MAX_GATE_LOGIN_BYTES = 4096
+_GATE_LOGIN_SEMAPHORE = threading.BoundedSemaphore(2)
+_COOKIE_SECRETS = {}
+_cookie_secret_lock = threading.Lock()
+_legacy_crypt_lock = threading.Lock()
+_LIBCRYPT = False
+
+
+def _load_libcrypt():
+    global _LIBCRYPT
+    if _LIBCRYPT is not False:
+        return _LIBCRYPT
+    for candidate in filter(None, (ctypes.util.find_library('crypt'), 'libcrypt.so.1', 'libcrypt.so')):
+        try:
+            lib = ctypes.CDLL(candidate)
+            lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            lib.crypt.restype = ctypes.c_char_p
+            _LIBCRYPT = lib
+            return lib
+        except (OSError, AttributeError):
+            continue
+    _LIBCRYPT = None
+    return None
+
+
+def _verify_legacy_bcrypt(slug, digest, password):
+    """Verify a pre-upgrade htpasswd bcrypt credential ($2y$/$2b$/$2a$)."""
+    pw_bytes = password.encode('utf-8')
+    if not pw_bytes or len(pw_bytes) > 72 or b'\x00' in pw_bytes:
+        return False
     try:
-        result = subprocess.run([HTPASSWD_BIN, '-niB', slug], input=password + '\n',
-                                text=True, capture_output=True, check=True, timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise BundleValidationError(f'cannot hash gated password: {exc}') from exc
-    line = result.stdout.strip()
-    if not line.startswith(slug + ':'):
-        raise BundleValidationError('htpasswd returned an invalid record')
-    return line
+        digest_bytes = digest.encode('ascii', 'strict')
+    except UnicodeEncodeError:
+        return False
+    try:
+        import bcrypt as _bcrypt  # optional system package (python3-bcrypt)
+    except ImportError:
+        _bcrypt = None
+    if _bcrypt is not None:
+        try:
+            return bool(_bcrypt.checkpw(pw_bytes, digest_bytes))
+        except ValueError:
+            return False
+    with _legacy_crypt_lock:
+        lib = _load_libcrypt()
+        if lib is not None:
+            out = lib.crypt(pw_bytes, digest_bytes)
+            if out and not out.startswith(b'*'):
+                return hmac.compare_digest(out, digest_bytes)
+    htpasswd_bin = shutil.which('htpasswd')
+    legacy_path = _gate_auth_file(slug, '.htpasswd')
+    if htpasswd_bin and legacy_path and os.path.isfile(legacy_path):
+        try:
+            res = subprocess.run([htpasswd_bin, '-vi', legacy_path, slug],
+                                 input=password + '\n', text=True, capture_output=True, timeout=5)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return False
 
 
-def _htpasswd_path(slug):
+def _gate_auth_file(slug, suffix='.gate'):
     if not slug or not _RE_SLUG.match(slug):
         return None
-    path = os.path.join(HTPASSWD_DIR, slug + '.htpasswd')
+    path = os.path.join(HTPASSWD_DIR, slug + suffix)
     return path if os.path.dirname(os.path.realpath(path)) == os.path.realpath(HTPASSWD_DIR) else None
 
 
-def _update_htpasswd(slug, password=None):
-    """Atomically write one credential file per slug, or remove it."""
-    path = _htpasswd_path(slug)
+def _gate_path(slug):
+    return _gate_auth_file(slug, '.gate')
+
+
+def _gate_hash(password):
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(password.encode('utf-8'), salt=salt,
+                             n=_GATE_SCRYPT_N, r=_GATE_SCRYPT_R, p=_GATE_SCRYPT_P, dklen=32)
+    return f'scrypt${_GATE_SCRYPT_N}${_GATE_SCRYPT_R}${_GATE_SCRYPT_P}${salt.hex()}${derived.hex()}'
+
+
+def _gate_verify_record(record, password):
+    raw = (record or '').strip()
+    if raw.startswith('htpasswd:'):
+        body = raw[len('htpasswd:'):]
+        slug, sep, digest = body.partition(':')
+        if not sep or not digest.startswith(('$2y$', '$2b$', '$2a$')):
+            return False
+        return _verify_legacy_bcrypt(slug, digest, password)
+    parts = raw.split('$')
+    if len(parts) != 6 or parts[0] != 'scrypt':
+        return False
+    try:
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt, expected = bytes.fromhex(parts[4]), bytes.fromhex(parts[5])
+        if not expected or n <= 0 or r <= 0 or p <= 0:
+            return False
+        actual = hashlib.scrypt(password.encode('utf-8'), salt=salt,
+                                n=n, r=r, p=p, dklen=len(expected))
+    except (ValueError, OverflowError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+def _update_gate_auth(slug, password=None):
+    """Atomically write one scrypt credential file per slug (mode 0600), or remove it."""
+    path = _gate_path(slug)
     if not path:
         raise BundleValidationError(f'invalid slug: {slug}')
+    legacy = _gate_auth_file(slug, '.htpasswd')
+    if legacy:
+        try:
+            os.unlink(legacy)
+        except FileNotFoundError:
+            pass
     if password is None:
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
         return
-    os.makedirs(HTPASSWD_DIR, mode=0o755, exist_ok=True)
-    os.chmod(HTPASSWD_DIR, 0o755)
+    os.makedirs(HTPASSWD_DIR, mode=0o700, exist_ok=True)
+    os.chmod(HTPASSWD_DIR, 0o700)
     tmp = f'{path}.tmp-{secrets.token_hex(4)}'
-    # This is intentionally world-readable: local users can already read the
-    # 0755 gated webroot, while nginx workers must read this bcrypt hash per request.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-        fh.write(_htpasswd_hash(slug, password) + '\n')
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(_gate_hash(password) + '\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _cookie_secret():
+    os.makedirs(HTPASSWD_DIR, mode=0o700, exist_ok=True)
+    key = os.path.realpath(HTPASSWD_DIR)
+    with _cookie_secret_lock:
+        cached = _COOKIE_SECRETS.get(key)
+        secret_path = os.path.join(key, '.cookie-secret')
+        if cached and os.path.isfile(secret_path):
+            return cached
+        try:
+            with open(secret_path, 'rb') as fh:
+                raw = fh.read().strip()
+            if len(raw) >= 32:
+                _COOKIE_SECRETS[key] = raw
+                return raw
+        except FileNotFoundError:
+            pass
+        generated = secrets.token_hex(32).encode('ascii')
+        tmp = f'{secret_path}.tmp-{secrets.token_hex(4)}'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(generated + b'\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, secret_path)
+        _COOKIE_SECRETS[key] = generated
+        return generated
+
+
+def _gate_record_read(slug):
+    if not slug or not _RE_SLUG.match(slug):
+        return None
+    snap_dir = _slug_dir(slug, 'gated')
+    if not snap_dir or not os.path.isdir(snap_dir):
+        return None
+    path = _gate_path(slug)
+    if path:
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                record = fh.readline().strip()
+            if record.startswith('scrypt$'):
+                return record
+        except OSError:
+            pass
+    legacy_path = _gate_auth_file(slug, '.htpasswd')
+    if legacy_path:
+        try:
+            with open(legacy_path, 'r', encoding='utf-8') as fh:
+                line = fh.readline().strip()
+            user, sep, digest = line.partition(':')
+            if sep and user == slug and digest.startswith(('$2y$', '$2b$', '$2a$')):
+                return f'htpasswd:{slug}:{digest}'
+        except OSError:
+            pass
+    return None
+
+
+def _gate_cookie_name(slug):
+    return 'dg_' + slug
+
+
+def _make_gate_cookie(slug, record, now=None):
+    exp = int(time.time() if now is None else now) + _GATE_COOKIE_TTL
+    msg = f'{slug}|{exp}|{record}'.encode('utf-8')
+    mac = hmac.new(_cookie_secret(), msg, hashlib.sha256).hexdigest()
+    return f'{exp}.{mac}'
+
+
+def _gate_cookie_ok(cookie_header, slug, record, now=None):
+    if not cookie_header or not record:
+        return False
+    want_name = _gate_cookie_name(slug)
+    now_s = int(time.time() if now is None else now)
+    for part in cookie_header.split(';'):
+        name, eq, value = part.strip().partition('=')
+        if not eq or name != want_name:
+            continue
+        exp_s, dot, mac = value.strip().partition('.')
+        if not dot or not exp_s.isdigit() or not mac:
+            continue
+        exp = int(exp_s)
+        if exp < now_s:
+            continue
+        msg = f'{slug}|{exp}|{record}'.encode('utf-8')
+        expected = hmac.new(_cookie_secret(), msg, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(mac, expected):
+            return True
+    return False
+
+
+def _safe_gate_next(slug, raw_next):
+    default = f'/g/{slug}/'
+    if not isinstance(raw_next, str) or not raw_next:
+        return default
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch == '\\' for ch in raw_next):
+        return default
+    parts = urllib.parse.urlsplit(raw_next)
+    if parts.scheme or parts.netloc or not parts.path.startswith(default):
+        return default
+    segments = urllib.parse.unquote(parts.path).split('/')
+    if '..' in segments or any(ch == '\\' or ord(ch) < 0x20 for seg in segments for ch in seg):
+        return default
+    return parts.path + (f'?{parts.query}' if parts.query else '')
+
+
+def _parse_gate_login_body(raw_bytes, ctype):
+    text = raw_bytes.decode('utf-8', 'replace')
+    if 'application/json' in (ctype or ''):
+        try:
+            payload = json.loads(text) or {}
+        except ValueError:
+            return '', ''
+        if not isinstance(payload, dict):
+            return '', ''
+        code = payload.get('code') if 'code' in payload else payload.get('password', '')
+        nxt = payload.get('next', '')
+        return (code if isinstance(code, str) else ''), (nxt if isinstance(nxt, str) else '')
+    parsed = urllib.parse.parse_qs(text, keep_blank_values=True)
+    code = (parsed.get('code') or parsed.get('password') or [''])[0]
+    nxt = (parsed.get('next') or [''])[0]
+    return code, nxt
+
+
+def _gate_login_page(slug, next_url, err=False, busy=False):
+    """Render the public passcode page without browser password-manager triggers.
+
+    Uses a neutral text input masked with `-webkit-text-security: disc` (`name="code"`,
+    `autocomplete="off"`, no `type="password"`), so Chrome never offers saved domain
+    usernames or the "Save password?" prompt.
+    """
+    site = _load_site()
+    title = (_state_load().get('items', {}).get(slug) or {}).get('title') or slug
+    err_msg = ('Too many attempts — try again in a moment' if busy
+               else ('Incorrect access code' if err else ''))
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="robots" content="noindex,nofollow">'
+        f'<link rel="icon" href="{html_escape(site["favicon"], quote=True)}">'
+        f'<title>{html_escape(title)}</title>'
+        '<style>'
+        ':root{--bg:#f6f7f9;--card:#fff;--ink:#141518;--muted:#686d76;--line:#dcdfe4;--accent:#1d6ef2;--err:#d93025;--warn:#9a6700}'
+        '@media(prefers-color-scheme:dark){:root{--bg:#0d0e11;--card:#16181d;--ink:#f3f4f6;--muted:#8e939e;--line:#2a2e37;--accent:#2997ff;--err:#ff5a4f;--warn:#ffd60a}}'
+        '*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:1.5rem;'
+        'background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}'
+        '.card{width:100%;max-width:360px;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:2rem 1.75rem;text-align:center;box-shadow:0 12px 36px rgba(0,0,0,.08)}'
+        '.eyebrow{font-size:.72rem;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);font-weight:600;margin-bottom:.7rem}'
+        'h1{font-size:1.35rem;font-weight:700;letter-spacing:-.02em;line-height:1.25;margin:0;word-break:keep-all;overflow-wrap:anywhere}'
+        '.sub{color:var(--muted);font-size:.88rem;margin:.45rem 0 1.5rem}'
+        'form{display:flex;flex-direction:column;gap:.65rem}'
+        '.field{position:relative;width:100%}'
+        'input[type="text"]{width:100%;text-align:center;background:var(--bg);border:1px solid var(--line);border-radius:12px;color:var(--ink);'
+        'font:500 1rem inherit;padding:.82rem 3.3rem;outline:none;transition:border-color .15s}'
+        'input.masked{-webkit-text-security:disc}'
+        'input[type="text"]:focus{border-color:var(--accent)}'
+        '.tog{position:absolute;right:.55rem;top:50%;transform:translateY(-50%);background:transparent;color:var(--muted);border:0;border-radius:8px;font:500 .76rem inherit;padding:.3rem .5rem;cursor:pointer}'
+        '.tog:hover{color:var(--ink)}'
+        'button[type="submit"]{width:100%;background:var(--accent);color:#fff;border:0;border-radius:12px;font:600 .98rem inherit;padding:.85rem;cursor:pointer}'
+        '.ime{color:var(--warn);font-size:.78rem}'
+        '.err{color:var(--err);font-size:.84rem;min-height:1.2rem;margin-top:.55rem}'
+        '</style></head><body>'
+        '<main class="card">'
+        f'<div class="eyebrow">{html_escape(site["name"])}</div>'
+        f'<h1>{html_escape(title)}</h1>'
+        '<p class="sub">Password protected</p>'
+        f'<form method="post" action="/g/{html_escape(slug, quote=True)}/__gate" autocomplete="off" data-gate-form="1">'
+        f'<input type="hidden" name="next" value="{html_escape(next_url, quote=True)}">'
+        '<div class="field">'
+        '<input id="code" name="code" type="text" class="masked" placeholder="Access code" aria-label="Access code"'
+        ' autofocus autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"'
+        ' data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other">'
+        '<button type="button" class="tog" id="tog" aria-label="Show access code">Show</button>'
+        '</div>'
+        '<div class="ime" id="ime" hidden>한/영 키가 한글 상태입니다</div>'
+        '<button type="submit">Open</button>'
+        '</form>'
+        f'<div class="err" role="alert">{html_escape(err_msg)}</div>'
+        '</main>'
+        '<script>(function(){var c=document.getElementById("code"),t=document.getElementById("tog"),m=document.getElementById("ime");'
+        'if(!c)return;'
+        'c.addEventListener("input",function(){if(m)m.hidden=!/[\\u3131-\\u318E\\uAC00-\\uD7A3]/.test(c.value);});'
+        'if(t)t.addEventListener("click",function(){var h=c.classList.toggle("masked");t.textContent=h?"Show":"Hide";c.focus();});'
+        '})();</script>'
+        '</body></html>'
+    )
 
 
 def _local_ingest(slug, owner, src, title, ttl_hours, files, mode='open', password=''):
@@ -1814,7 +2484,8 @@ def _local_ingest(slug, owner, src, title, ttl_hours, files, mode='open', passwo
             except FileNotFoundError:
                 pass
             return
-        os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(path), 0o700)
         tmp = f'{path}.rollback-{secrets.token_hex(4)}'
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'wb') as fh:
@@ -1874,18 +2545,24 @@ def _local_ingest(slug, owner, src, title, ttl_hours, files, mode='open', passwo
         if old_dir != d and os.path.lexists(d):
             return {'ok': False, 'error': 'target slug already exists in the requested mode'}
 
-        auth_path = _htpasswd_path(slug)
-        old_auth = None
-        old_auth_mode = 0o644
-        if auth_path:
+        auth_backups = []
+        for cand_path, default_mode in (
+            (_gate_path(slug), 0o600),
+            (_gate_auth_file(slug, '.htpasswd'), 0o644),
+        ):
+            if not cand_path:
+                continue
+            data = None
+            mode_bits = default_mode
             try:
-                with open(auth_path, 'rb') as fh:
-                    old_auth = fh.read()
-                old_auth_mode = os.stat(auth_path).st_mode & 0o777
+                with open(cand_path, 'rb') as fh:
+                    data = fh.read()
+                mode_bits = os.stat(cand_path).st_mode & 0o777
             except FileNotFoundError:
                 pass
             except OSError as exc:
                 return {'ok': False, 'error': f'cannot read prior credential: {exc}'}
+            auth_backups.append((cand_path, data, mode_bits))
 
         # Prefix artifacts with the slug so reconcile can identify their transaction.
         stage = f'{d}.stage-{secrets.token_hex(8)}'
@@ -1934,11 +2611,11 @@ def _local_ingest(slug, owner, src, title, ttl_hours, files, mode='open', passwo
                     errors.append(f'cannot restore prior snapshot {old_dir}: {exc}')
             if os.path.lexists(stage) and not _remove_flat_dir(stage):
                 errors.append(f'cannot remove staging directory {stage}')
-            if auth_path:
+            for cand_path, data, mode_bits in auth_backups:
                 try:
-                    _restore_auth(auth_path, old_auth, old_auth_mode)
+                    _restore_auth(cand_path, data, mode_bits)
                 except Exception as exc:
-                    errors.append(f'cannot restore prior credential {auth_path}: {exc}')
+                    errors.append(f'cannot restore prior credential {cand_path}: {exc}')
             return errors
 
         def rollback_state():
@@ -1971,7 +2648,7 @@ def _local_ingest(slug, owner, src, title, ttl_hours, files, mode='open', passwo
         try:
             if mode == 'gated':
                 # Between invalidation and the new hash, either snapshot may exist but neither is readable.
-                _update_htpasswd(slug, None)
+                _update_gate_auth(slug, None)
             # Rename the old directory out of the way only after the complete stage succeeded.
             if old_dir:
                 backup = f'{old_dir}.old-{secrets.token_hex(4)}'
@@ -1979,9 +2656,9 @@ def _local_ingest(slug, owner, src, title, ttl_hours, files, mode='open', passwo
             os.replace(stage, d)
             installed = True
             if mode == 'gated':
-                _update_htpasswd(slug, password)
+                _update_gate_auth(slug, password)
             elif old_mode == 'gated':
-                _update_htpasswd(slug, None)
+                _update_gate_auth(slug, None)
         except Exception as exc:
             rollback_errors = rollback() + rollback_state()
             error = f'cannot commit snapshot: {exc}'
@@ -2019,10 +2696,13 @@ def _local_refresh(now):
 
 
 def _is_bundled(slug, item):
-    """A snapshot with linked documents has files beside index.html; Update must keep them."""
+    """A snapshot with linked HTML documents has pages beside index.html; Update must keep them."""
     d = _slug_dir(slug, item.get('mode', 'open'))
     try:
-        return bool(d) and any(n not in ('index.html', INDEXABLE) for n in os.listdir(d))
+        return bool(d) and any(
+            n != 'index.html' and n.lower().endswith(('.html', '.htm'))
+            for n in os.listdir(d)
+        )
     except OSError:
         return False
 
@@ -2059,10 +2739,10 @@ def _local_revoke(slug, owner):
         snapshot = _slug_dir(s, _it.get('mode', 'open'))
         if os.path.lexists(snapshot) and not _remove_slug_dir(s, _it.get('mode', 'open')):
             if _it.get('mode', 'open') == 'gated':
-                _update_htpasswd(s, None)
+                _update_gate_auth(s, None)
             return {'ok': False, 'error': 'cannot remove snapshot directory'}
         if _it.get('mode', 'open') == 'gated':
-            _update_htpasswd(s, None)
+            _update_gate_auth(s, None)
         state['items'].pop(s, None)
         return {'ok': True, 'slug': s}
     return _local_mutate(slug, owner, _do)
@@ -2095,6 +2775,20 @@ def _local_set_expiry(slug, owner, ttl_hours):
 def publish_public(name, ttl_hours, owner, mode='open', password='', docs=None, plan_id=''):
     if not PUBLIC_ENABLED:
         return False, 'external publish not configured (state/publish.env)'
+    path = safe_resolve(name)
+    folder = None
+    if not path or os.path.isdir(path):
+        try:
+            folder = resolve_publish_folder(name)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return False, f'folder publish failed: {exc}'
+        if folder:
+            if PUBLIC_MODE == 'local' or not remote_supports('1'):
+                return False, 'folder publish needs a remote v1 target'
+            name = name.rstrip('/')
+            path = str(folder)
+            if docs is not None:
+                return False, 'folder publish includes the whole tree; docs is not supported'
     if FUNNEL_PORT and not funnel_switch():
         # Publishing externally is the owner asking for the public entrance; it is off until then.
         ok, message = set_funnel(True)
@@ -2119,29 +2813,35 @@ def publish_public(name, ttl_hours, owner, mode='open', password='', docs=None, 
     # Validate the credential before reading or writing any source/public data.
     if mode == 'gated' and (not isinstance(password, str) or not password):
         return False, 'gated publish requires a password'
-    # A control character would be silently truncated: htpasswd reads one line from stdin,
-    # so "abc\ndef" would store the credential "abc" while the person who typed it believes
-    # the password is longer. Refuse instead of weakening it behind their back. htpasswd
-    # also caps bcrypt input at 72 bytes and would quietly ignore the rest.
+    # Refuse control characters or line breaks so pasted multi-line text never stores a
+    # surprising credential, and bound password byte length inside the login body limit.
     if mode == 'gated':
         if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in password):
             return False, 'password must not contain control characters or line breaks'
-        if len(password.encode('utf-8')) > 72:
-            return False, 'password must be at most 72 bytes (the bcrypt limit)'
+        if len(password.encode('utf-8')) > 1024:
+            return False, 'password must be at most 1024 bytes'
     if docs is not None and (not isinstance(docs, list) or any(not isinstance(doc, str) or not doc for doc in docs)):
         return False, 'docs must be a list of document names'
-    path = safe_resolve(name)
     if not path or not os.path.lexists(path):
         return False, f'not found: {name}'
-    if not name.lower().endswith(('.html', '.htm')):
+    if not folder and not name.lower().endswith(('.html', '.htm')):
         return False, 'only HTML pages can be published externally'
     warnings = []
-    if docs:
+    image_map = {}
+    if folder:
+        try:
+            files = build_folder_files(folder)
+            title = doc_title(folder / 'index.html') or name
+        except Exception as exc:
+            return False, f'folder publish failed: {exc}'
+        html_bytes = None
+    elif docs:
         plan_ok, plan = _consume_bundle_plan(plan_id, owner, name, docs)
         if not plan_ok:
             return False, plan
         try:
-            title, files, warnings, current = build_bundle_files(name, docs, include_integrity=True)
+            title, files, warnings, current = build_bundle_files(
+                name, docs, include_integrity=True, image_map=image_map)
         except Exception as e:
             return False, f'bundle failed: {e}'
         changed = [doc for doc in dict.fromkeys(docs)
@@ -2150,21 +2850,32 @@ def publish_public(name, ttl_hours, owner, mode='open', password='', docs=None, 
             return False, 'source changed after bundle plan: ' + ', '.join(changed)
         html_bytes = None
     else:
+        use_files = PUBLIC_MODE == 'local' or remote_supports('1')
         try:
-            title, html_bytes, asset_warnings = bundle_single_file(name)
+            if use_files:
+                limit = LOCAL_MAX_BYTES if PUBLIC_MODE == 'local' else MAX_BUNDLE_TOTAL_BYTES
+                files = {}
+                title, html_bytes, asset_warnings = bundle_single_file(
+                    name, files=files, image_map=image_map,
+                    reserved={'index.html', INDEXABLE}, max_total=limit)
+                files['index.html'] = html_bytes
+            else:
+                title, html_bytes, asset_warnings = bundle_single_file(name)
+                files = {'index.html': html_bytes}
             # Same channel the bundle path already uses: the caller shows these,
             # so a page that shipped without its stylesheet says so at publish time
             # instead of being discovered later in a browser.
             warnings = asset_warnings
-            files = {'index.html': html_bytes}
         except Exception as e:
             return False, f'bundle failed: {e}'
-    try:
-        attachments = add_attachments(files)
-    except Exception as e:
-        return False, f'attachments failed: {e}'
-    files = {member: with_site_icon(data) if member.lower().endswith(('.html', '.htm')) else data
-             for member, data in files.items()}
+    attachments = []
+    if not folder:
+        try:
+            attachments = add_attachments(files, image_map=image_map)
+        except Exception as e:
+            return False, f'attachments failed: {e}'
+        files = {member: with_site_icon(data) if member.lower().endswith(('.html', '.htm')) else data
+                 for member, data in files.items()}
     if html_bytes is not None:
         html_bytes = files['index.html']
     slug = _slugify(title, name)
@@ -2185,7 +2896,7 @@ def publish_public(name, ttl_hours, owner, mode='open', password='', docs=None, 
             if live and live.get('mode', 'open') != mode:
                 return False, (
                     f'{name} is already published as {live.get("mode", "open")} at '
-                    f'{BASE_URL}/{live["slug"]}/ — revoke it first, then publish as '
+                    f'{live["url"]} — revoke it first, then publish as '
                     f'{mode}. Switching in place would change what an already-shared '
                     'link does without telling anyone holding it.')
             if reused:
@@ -2239,10 +2950,12 @@ def publish_public(name, ttl_hours, owner, mode='open', password='', docs=None, 
     if not isinstance(r, dict) or 'expiry' not in r:
         return False, 'ingest returned an invalid result'
     slug = r.get('slug', slug)      # the local target may mint a fresh slug
-    prefix = '/g' if mode == 'gated' and PUBLIC_MODE == 'local' else ''
-    return True, {'url': f'{BASE_URL}{prefix}/{slug}/', 'slug': slug, 'expiry': r.get('expiry'),
+    prefix = '/g' if mode == 'gated' else ''
+    url = (r.get('url') if PUBLIC_MODE != 'local' else None) or f'{BASE_URL}{prefix}/{slug}/'
+    return True, {'url': url, 'slug': slug, 'expiry': r.get('expiry'),
                   'ttl_hours': r.get('ttl_hours'), 'mode': mode,
-                  'bundle': sorted(files) if docs else None, 'attachments': attachments,
+                  'bundle': sorted(m for m in files if m.lower().endswith(('.html', '.htm'))) if docs else None,
+                  'attachments': attachments,
                   'warnings': warnings}
 
 
@@ -2275,7 +2988,7 @@ def public_list(owner):
             any(not isinstance(it, dict) or not isinstance(it.get('slug'), str) for it in items)):
         return {'ok': False, 'error': 'ingest returned an invalid item list'}
     for it in items:
-        prefix = '/g' if PUBLIC_MODE == 'local' and it.get('mode', 'open') == 'gated' else ''
+        prefix = '/g' if it.get('mode', 'open') == 'gated' else ''
         it['url'] = f'{BASE_URL}{prefix}/{it["slug"]}/'
     return d
 
@@ -2452,14 +3165,117 @@ def save_uploaded_file(filename, data_b64, destination=None):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _json(self, status, payload):
+    def _json(self, status, payload, head_only=False):
         body = json.dumps(payload).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.end_headers()
-        self.wfile.write(body)
+        if not head_only:
+            self.wfile.write(body)
+
+    def _html(self, status, html_text, extra_headers=None, head_only=False):
+        body = html_text.encode('utf-8') if isinstance(html_text, str) else html_text
+        self.send_response(status)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Robots-Tag', 'noindex, nofollow')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        for key, val in (extra_headers or ()):
+            self.send_header(key, val)
+        self.end_headers()
+        if not head_only and body:
+            self.wfile.write(body)
+
+    def _empty(self, status, extra_headers=None):
+        self.send_response(status)
+        if status != 204:
+            self.send_header('Content-Length', '0')
+        self.send_header('Cache-Control', 'no-store')
+        for key, val in (extra_headers or ()):
+            self.send_header(key, val)
+        self.end_headers()
+
+    def _gate_cookie_secure(self):
+        if BASE_URL.lower().startswith('https://'):
+            return True
+        proto = self.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
+        return proto == 'https'
+
+    def _handle_gate_get(self, raw_path, head_only=False):
+        slug = self.headers.get('X-Gate-Slug', '').strip()
+        if raw_path == '/__gate/check':
+            record = _gate_record_read(slug)
+            if record and _gate_cookie_ok(self.headers.get('Cookie', ''), slug, record):
+                self._empty(204)
+            else:
+                self._empty(401)
+            return True
+        if raw_path == '/__gate/page':
+            record = _gate_record_read(slug)
+            if not record:
+                self._html(404, '<!doctype html><title>Not found</title><p>Not found</p>', head_only=head_only)
+                return True
+            next_url = _safe_gate_next(slug, self.headers.get('X-Gate-Next', ''))
+            self._html(401, _gate_login_page(slug, next_url), head_only=head_only)
+            return True
+        if raw_path == '/__gate/login':
+            record = _gate_record_read(slug)
+            if not record:
+                self._html(404, '<!doctype html><title>Not found</title><p>Not found</p>', head_only=head_only)
+                return True
+            self._empty(303, extra_headers=[('Location', f'/g/{slug}/')])
+            return True
+        return False
+
+    def _handle_gate_post(self):
+        raw_len = self.headers.get('Content-Length')
+        if raw_len is None:
+            self._html(411, '<!doctype html><title>411</title><p>Content-Length required</p>')
+            return
+        try:
+            n = int(raw_len)
+        except ValueError:
+            self._html(400, '<!doctype html><title>400</title><p>Invalid Content-Length</p>')
+            return
+        if n < 0 or n > _MAX_GATE_LOGIN_BYTES:
+            self._html(413, '<!doctype html><title>413</title><p>Payload too large</p>')
+            return
+        raw_body = self.rfile.read(n) if n else b''
+        slug = self.headers.get('X-Gate-Slug', '').strip()
+        record = _gate_record_read(slug)
+        if not record:
+            self._html(404, '<!doctype html><title>Not found</title><p>Not found</p>')
+            return
+        code, raw_next = _parse_gate_login_body(raw_body, self.headers.get('Content-Type', ''))
+        next_url = _safe_gate_next(slug, raw_next)
+        if not _GATE_LOGIN_SEMAPHORE.acquire(blocking=False):
+            self._html(503, _gate_login_page(slug, next_url, busy=True),
+                       extra_headers=[('Retry-After', '1')])
+            return
+        try:
+            matched = bool(code) and len(code.encode('utf-8')) <= 1024 and _gate_verify_record(record, code)
+        finally:
+            _GATE_LOGIN_SEMAPHORE.release()
+        if not matched:
+            self._html(401, _gate_login_page(slug, next_url, err=True))
+            return
+        cookie_val = _make_gate_cookie(slug, record)
+        attrs = [
+            f'{_gate_cookie_name(slug)}={cookie_val}',
+            f'Path=/g/{slug}/',
+            f'Max-Age={_GATE_COOKIE_TTL}',
+            'HttpOnly',
+            'SameSite=Lax',
+        ]
+        if self._gate_cookie_secure():
+            attrs.append('Secure')
+        self._empty(303, extra_headers=[
+            ('Location', next_url),
+            ('Set-Cookie', '; '.join(attrs)),
+        ])
 
     def _read_body(self):
         n = int(self.headers.get('Content-Length', '0'))
@@ -2478,8 +3294,21 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get(IDENTITY_HEADER, '')
 
     def authorized(self):
+        caller = self._owner()
+        if not caller:
+            return False
         owner = os.environ.get('STATIONDESK_OWNER', '')
-        return bool(owner) and self._owner() == owner
+        if owner and caller == owner:
+            return True
+        root = os.environ.get('STATIONDESK_ROOT', STATIONDESK_ROOT)
+        try:
+            with open(os.path.join(root, 'state/box.toml'), 'rb') as stream:
+                raw = tomllib.load(stream).get('owners') or []
+                if isinstance(raw, list) and caller in [item.strip() for item in raw if isinstance(item, str)]:
+                    return True
+        except (OSError, ValueError):
+            pass
+        return False
 
     def same_origin(self):
         # nginx preserves the browser's Host, including local tunnel ports.
@@ -2490,8 +3319,25 @@ class Handler(BaseHTTPRequestHandler):
                 and bool(origin.netloc)
                 and origin.netloc.lower() == self.headers.get('Host', '').lower())
 
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if self._handle_gate_get(parsed.path, head_only=True):
+            return
+        path = self._strip(parsed.path)
+        if path in ('/api/health', '/health', '/'):
+            self._json(200, {'ok': True, 'service': 'stationdesk-publish', 'port': PORT, 'public_enabled': PUBLIC_ENABLED,
+                             'public_mode': PUBLIC_MODE, 'gated_enabled': GATED_ENABLED,
+                             'gated_disabled_reason': GATED_DISABLED_REASON}, head_only=True)
+            return
+        if not self.authorized():
+            self._json(403, {'ok': False, 'error': 'Owner only' if self._owner() else 'identity header missing'}, head_only=True)
+            return
+        self._json(404, {'ok': False, 'error': f'unknown path: {path}'}, head_only=True)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if self._handle_gate_get(parsed.path):
+            return
         path = self._strip(parsed.path)
         if path not in ('/', '/health', '/api/health') and not self.authorized():
             return self._json(403, {'ok': False, 'error': 'Owner only' if self._owner() else 'identity header missing'})
@@ -2511,11 +3357,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json(status, payload)
             return
         if path in ('/api/list', '/list'):
+            gated = gated_available()
             self._json(200, {'ok': True, 'items': list_items(), 'root': ROOT, 'public_enabled': PUBLIC_ENABLED,
-                             'public_mode': PUBLIC_MODE, 'gated_enabled': GATED_ENABLED,
-                             'gated_disabled_reason': GATED_DISABLED_REASON, 'doc_url': DOC_URL,
+                             'public_mode': PUBLIC_MODE, 'gated_enabled': gated,
+                             'gated_disabled_reason': '' if gated else gated_unavailable_reason(), 'doc_url': DOC_URL,
                              'funnel': funnel_status(), 'site': site_settings(),
                              'indexing': indexing_status()})
+            return
+        if path == '/api/share-target':
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            names = query.get('name', [])
+            if len(names) != 1:
+                return self._json(400, {'ok': False, 'error': 'exactly one name is required'})
+            name = names[0]
+            source = safe_resolve(name)
+            if not source or os.path.isdir(source):
+                try:
+                    source = resolve_publish_folder(name)
+                except (OSError, ValueError, RuntimeError):
+                    source = None
+            if not source or not os.path.exists(source):
+                return self._json(404, {'ok': False, 'error': 'Share path not found'})
+            self._json(200, {'ok': True, 'name': name.rstrip('/')})
             return
         if path in ('/api/health', '/health', '/'):
             self._json(200, {'ok': True, 'service': 'stationdesk-publish', 'port': PORT, 'public_enabled': PUBLIC_ENABLED,
@@ -2531,9 +3394,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {'ok': False, 'error': f'unknown path: {path}'})
 
     def do_POST(self):
+        raw_path = urllib.parse.urlparse(self.path).path
+        if raw_path == '/__gate/login':
+            return self._handle_gate_post()
         if not self.authorized() or not self.same_origin():
             return self._json(403, {'ok': False, 'error': 'Owner and same origin required'})
-        path = self._strip(urllib.parse.urlparse(self.path).path)
+        path = self._strip(raw_path)
         try:
             if self.headers.get_content_type() != 'application/json':
                 raise ValueError('Content-Type must be application/json')

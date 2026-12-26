@@ -43,7 +43,9 @@ if shutil.which('tailscale'):
 box = Path(sys.argv[1]) / 'state/box.toml'
 if box.exists():
     values = tomllib.loads(box.read_text())
-    owner = owner or values.get('owner', '')
+    owners = values.get('owners') or []
+    first_owner = owners[0] if isinstance(owners, list) and owners and isinstance(owners[0], str) else ''
+    owner = owner or values.get('owner', '') or first_owner
     fqdn = fqdn or values.get('fqdn', '')
 if not owner:
     sys.exit('Log in to Tailscale before installing StationDesk (on a tagged node, set owner in state/box.toml).')

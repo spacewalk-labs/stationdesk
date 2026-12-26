@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const {
   BROWSE_PATCHES,
+  bindStationDeskAccountScope,
   KNOWN_BUNDLE_SHAPES,
   PINNED_SHA,
   PRUNE_SIDEBAR_ORDER_SRC,
@@ -30,6 +31,7 @@ assert.deepEqual(BROWSE_PATCHES.map((patch) => patch.name), [
 ]);
 const byName = (name) => SUBAGENT_STREAM_PATCHES.find((patch) => patch.name === name);
 assert.deepEqual(SUBAGENT_STREAM_PATCHES.map((patch) => patch.name), [
+  "stationdesk-focused-account",
   "sidebar-order-atomic-reconcile",
   "sidebar-order-workspace-list-complete",
   "sidebar-order-workspace-list-from-cache",
@@ -212,8 +214,11 @@ assert.equal(
 );
 // Fleet bytes from before the bounded-sidebar-order upgrade remain accepted alongside the
 // two rows that describe what the upgrade produces.
-assert.equal(KNOWN_BUNDLE_SHAPES.length, 16);
+assert.equal(KNOWN_BUNDLE_SHAPES.length, 18);
 assert.deepEqual(KNOWN_BUNDLE_SHAPES[0].edits, []);
+const PRE_SCOPE = name => name !== "stationdesk-focused-account";
+const OLD_GENERAL_EDITS = GENERAL_EDITS.filter(PRE_SCOPE);
+const OLD_ALL_EDITS = ALL_EDITS.filter(PRE_SCOPE);
 const PRE_ARCHIVE_TIMEOUT = name => name !== "workspace-archive-request-timeout";
 const PRE_ORDER_PRUNE = name => PRE_ARCHIVE_TIMEOUT(name) && !name.startsWith("sidebar-order-workspace-list-");
 const PRE_TAB_CLOSE = name => name !== "workspace-tab-close-touch";
@@ -224,21 +229,21 @@ const PRE_IDENTITY = name => PRE_TOUCH_TARGET(name) && !name.startsWith("sidebar
 // older byte string.
 const PRE_BROWSER_VISIBILITY = name => !["browser-launch-visible", "browser-command-visible"].includes(name);
 const PRE_ANY = extra => name => extra(name) && PRE_ORDER_PRUNE(name) && PRE_BROWSER_VISIBILITY(name);
-assert.equal(key(KNOWN_BUNDLE_SHAPES[1].edits), key(GENERAL_EDITS.filter(PRE_ANY(PRE_IDENTITY))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[2].edits), key(ALL_EDITS.filter(PRE_ANY(PRE_IDENTITY))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[1].edits), key(OLD_GENERAL_EDITS.filter(PRE_ANY(PRE_IDENTITY))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[2].edits), key(OLD_ALL_EDITS.filter(PRE_ANY(PRE_IDENTITY))));
 const PRE_WORKSPACE_MENU = name => PRE_TOUCH_TARGET(name) && name !== "workspace-actions-coarse-pointer";
-assert.equal(key(KNOWN_BUNDLE_SHAPES[3].edits), key(GENERAL_EDITS.filter(PRE_ANY(PRE_WORKSPACE_MENU))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[4].edits), key(ALL_EDITS.filter(PRE_ANY(PRE_WORKSPACE_MENU))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[5].edits), key(GENERAL_EDITS.filter(PRE_ANY(PRE_TOUCH_TARGET))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[6].edits), key(ALL_EDITS.filter(PRE_ANY(PRE_TOUCH_TARGET))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[7].edits), key(GENERAL_EDITS.filter(PRE_ANY(PRE_TAB_CLOSE))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[8].edits), key(ALL_EDITS.filter(PRE_ANY(PRE_TAB_CLOSE))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[9].edits), key(GENERAL_EDITS.filter(PRE_ORDER_PRUNE)));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[10].edits), key(ALL_EDITS.filter(name => PRE_ORDER_PRUNE(name) && PRE_BROWSER_VISIBILITY(name))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[11].edits), key(GENERAL_EDITS.filter(PRE_ARCHIVE_TIMEOUT)));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[12].edits), key(ALL_EDITS.filter(name => PRE_ARCHIVE_TIMEOUT(name) && PRE_BROWSER_VISIBILITY(name))));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[13].edits), key(GENERAL_EDITS));
-assert.equal(key(KNOWN_BUNDLE_SHAPES[14].edits), key(ALL_EDITS.filter(PRE_BROWSER_VISIBILITY)));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[3].edits), key(OLD_GENERAL_EDITS.filter(PRE_ANY(PRE_WORKSPACE_MENU))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[4].edits), key(OLD_ALL_EDITS.filter(PRE_ANY(PRE_WORKSPACE_MENU))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[5].edits), key(OLD_GENERAL_EDITS.filter(PRE_ANY(PRE_TOUCH_TARGET))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[6].edits), key(OLD_ALL_EDITS.filter(PRE_ANY(PRE_TOUCH_TARGET))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[7].edits), key(OLD_GENERAL_EDITS.filter(PRE_ANY(PRE_TAB_CLOSE))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[8].edits), key(OLD_ALL_EDITS.filter(PRE_ANY(PRE_TAB_CLOSE))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[9].edits), key(OLD_GENERAL_EDITS.filter(PRE_ORDER_PRUNE)));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[10].edits), key(OLD_ALL_EDITS.filter(name => PRE_ORDER_PRUNE(name) && PRE_BROWSER_VISIBILITY(name))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[11].edits), key(OLD_GENERAL_EDITS.filter(PRE_ARCHIVE_TIMEOUT)));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[12].edits), key(OLD_ALL_EDITS.filter(name => PRE_ARCHIVE_TIMEOUT(name) && PRE_BROWSER_VISIBILITY(name))));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[13].edits), key(OLD_GENERAL_EDITS));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[14].edits), key(OLD_ALL_EDITS.filter(PRE_BROWSER_VISIBILITY)));
 // The two upgrade rows must stay MINE — the older row's sha IS the bytes a box already
 // has, and reusing it for the post-upgrade bytes would refuse that box instead of fixing
 // it. This is the shape of that mistake, in the one place it can be asserted.
@@ -246,8 +251,10 @@ assert.notEqual(KNOWN_BUNDLE_SHAPES[11].sha, KNOWN_BUNDLE_SHAPES[9].sha);
 assert.notEqual(KNOWN_BUNDLE_SHAPES[12].sha, KNOWN_BUNDLE_SHAPES[10].sha);
 assert.notEqual(KNOWN_BUNDLE_SHAPES[13].sha, KNOWN_BUNDLE_SHAPES[11].sha);
 assert.notEqual(KNOWN_BUNDLE_SHAPES[14].sha, KNOWN_BUNDLE_SHAPES[12].sha);
-assert.equal(key(KNOWN_BUNDLE_SHAPES[15].edits), key(ALL_EDITS));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[15].edits), key(OLD_ALL_EDITS));
 assert.notEqual(KNOWN_BUNDLE_SHAPES[15].sha, KNOWN_BUNDLE_SHAPES[14].sha);
+assert.equal(key(KNOWN_BUNDLE_SHAPES[16].edits), key(GENERAL_EDITS));
+assert.equal(key(KNOWN_BUNDLE_SHAPES[17].edits), key(ALL_EDITS));
 // NOTE: `includes(name, other)` reads the second argument as fromIndex and silently
 // checks ONE name — which is how a lifecycle edit could go missing from this table
 // unnoticed. `some`/`every` is the only form that checks both.
@@ -256,7 +263,9 @@ const UPGRADE_SHAS = ["9677225d385f2d5c78461412c80f84b6358caf04986b71414a78d4fc4
   "d9a3cbcb25807aaccda7897504ca3433e219384ad0033944553807263f38b127",
   "5749b20a3932fd100fb4534b162a49b734517e28921b858b79ac17479a311a47",
   "d022d9c7f9f2a1d5478a1db3f9fc5a7492acffa2e25552837f46459e58c9ae85",
-  "83dd5b3f369dffdc85b64f25ff909f8580b7c89289b2d82d817fa305200c4e38"];
+  "83dd5b3f369dffdc85b64f25ff909f8580b7c89289b2d82d817fa305200c4e38",
+  "525815f98dcfab22b504152c071b31e29a3f0310aa1f910fbf4c6b1b7da5fc1e",
+  "829ff55b85529c2c5377a3fd8ad16a361ae5ac0afc75d9c9cfea4dd0119edc3f"];
 for (const shape of KNOWN_BUNDLE_SHAPES) {
   assert.equal(shape.edits.some(name => LIFECYCLE_EDITS.includes(name)),
     UPGRADE_SHAS.includes(shape.sha),
@@ -265,7 +274,7 @@ for (const shape of KNOWN_BUNDLE_SHAPES) {
 assert.deepEqual(
   KNOWN_BUNDLE_SHAPES.filter(shape => shape.edits.some(name => LIFECYCLE_EDITS.includes(name)))
     .map(shape => LIFECYCLE_EDITS.filter(name => shape.edits.includes(name))),
-  [LIFECYCLE_EDITS, LIFECYCLE_EDITS, LIFECYCLE_EDITS, LIFECYCLE_EDITS, LIFECYCLE_EDITS],
+  UPGRADE_SHAS.map(() => LIFECYCLE_EDITS),
   "both lifecycle edits travel together, on exactly the rows that carry them",
 );
 
@@ -874,3 +883,42 @@ for (const shape of [undefined, null, {}, {servers: new Map(), hosts: ["s"], vis
 }
 
 console.log("patch-web-ui: shape transitions, bounded sidebar order, sidebar identity/drag preservation, idempotence, and refusal controls passed");
+
+// Use the same session and host snapshots the patched module passes into the bridge.
+{
+  const dataset = {};
+  global.document = { documentElement: { dataset } };
+  const events = [];
+  global.window = { dispatchEvent(event) { events.push([event.type, dataset.stationdeskAccountAgent]); } };
+  const sessions = {
+    local: { focusedAgentId: null, agents: new Map([["a", { provider: "claude" }]]),
+      agentDetails: new Map([["b", { provider: "agy" }]]) },
+    remote: { focusedAgentId: null, agents: new Map([["r", { provider: "codex" }]]),
+      agentDetails: new Map() },
+  };
+  let onSession, onHosts, hosts = [];
+  bindStationDeskAccountScope({
+    getState: () => ({ sessions }),
+    subscribe: (cb) => { onSession = cb; },
+  }, {
+    getHosts: () => hosts,
+    subscribeHostList: (cb) => { onHosts = cb; },
+  }, "bootstrap", ([host], connection) => host.connection === connection);
+  sessions.local.focusedAgentId = "a";
+  onSession();
+  assert.equal(dataset.stationdeskAccountAgent, undefined);
+  hosts = [{ serverId: "local", connection: "bootstrap" }, { serverId: "remote", connection: "other" }];
+  onHosts();
+  assert.equal(dataset.stationdeskAccountAgent, "claude");
+  sessions.local.focusedAgentId = "b";
+  onSession();
+  onSession();
+  sessions.remote.focusedAgentId = "r";
+  onSession();
+  sessions.local.focusedAgentId = null;
+  onSession();
+  assert.deepEqual(events, [undefined, "claude", "agy", undefined]
+    .map((agent) => ["stationdesk:account-context-changed", agent]));
+  delete global.document;
+  delete global.window;
+}

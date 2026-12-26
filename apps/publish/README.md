@@ -46,15 +46,24 @@ default document URL is `https://<STATIONDESK_FQDN>:8000`;
 `STATIONDESK_PUBLISH_DOC_URL` overrides it. Set
 `STATIONDESK_PUBLISH_TITLE_META=true` to enable optional HTML title metadata.
 
-For a local target, provide separate public, gated, and password directories and
-install `apache2-utils` (the `htpasswd` command). Include the supplied
-[public-server.conf](examples/public-server.conf) in your own user nginx HTTP
-configuration and supply your public DNS/TLS forwarding separately. The example
-listens on loopback and opens no public port. It deliberately keeps all public
-snapshots outside the private share directory. A remote target instead uses your
-ingest URL, base URL, and token environment variable; the receiver can declare
-bundle/gated capabilities through its health contract. No company service is a default.
-Gated snapshots need `apache2-utils` in either case.
+For a local target, provide separate public, gated, and password directories.
+Include the supplied [public-server.conf](examples/public-server.conf) in your own
+user nginx HTTP configuration and supply your public DNS/TLS forwarding separately.
+The example listens on loopback, delegates `/g/` password checks to `stationdesk-publish`,
+and opens no public port. It deliberately keeps all public snapshots outside the
+private share directory. A remote target instead uses your ingest URL, base URL, and
+token environment variable; the receiver can declare bundle/gated capabilities through
+its health contract. No company service is a default.
+
+Remote contract v1 also publishes a share-relative folder such as `slides/example`
+when it contains `index.html`; the name may be a symlink you placed in the share (for example
+`slides/example` -> `~/slides/example`). The snapshot keeps nested file paths and bytes as-is;
+dotfiles are excluded, and symlinks escaping the folder are rejected. Limits are
+1,024 files, 256 MiB per file and 320 MiB total. Local/Funnel and legacy remote
+targets reject folder publishing. Open or password links use the same expiry and
+revoke controls; remote password links use `/g/<slug>/`.
+Open `/publish/?share=slides%2Fexample` to manage that folder's sharing directly,
+including an existing link, even when it has no row in the first-page list.
 
 The list shows each document's own `<title>` (from the first 256 KB of the file) as the row heading,
 with the file name and project below it. Search matches title, file name and project; the filter

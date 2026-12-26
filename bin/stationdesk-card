@@ -28,9 +28,8 @@ def emit(root, card):
     return card['id']
 
 
-def cause(result):
+def cause(result, invocation):
     """One line saying why the unit failed: the last short non-JSON line it printed."""
-    invocation = os.environ.get('INVOCATION_ID')
     for _ in range(4 if invocation else 0):
         # The journal can trail the process by a moment; look again before giving up.
         try:
@@ -55,15 +54,21 @@ def main():
         parser.add_argument('--' + name)
     parser.add_argument('--peek', action='store_true')
     parser.add_argument('--resolves', action='store_true')
-    # systemd supplies SERVICE_RESULT to ExecStopPost even for auto restarts.
+    # Run by OnFailure, which systemd triggers for every failed attempt, restarting or not.
     parser.add_argument('--unit-result', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.unit_result:
-        if os.environ.get('SERVICE_RESULT', 'success') == 'success':
+        out = subprocess.run(['systemctl', '--user', 'show', '-p', 'ActiveState,Result,InvocationID', args.unit_result],
+                             capture_output=True, text=True).stdout
+        unit = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+        # ExecStopPost also runs on success; it must not reopen a recovered fault.
+        if unit.get('Result') == 'success':
             return
+        # Report the native state; the central box policy decides whether it may interrupt.
         card = {'group': 'unit:' + args.unit_result, 'source': 'systemd',
-                'level': 'urgent', 'title': 'App unit failed: ' + args.unit_result,
-                'body': cause(os.environ['SERVICE_RESULT']), 'peek': True}
+                'level': 'normal', 'title': 'App unit failed: ' + args.unit_result,
+                'body': cause(unit.get('Result', ''), unit.get('InvocationID')),
+                'peek': unit.get('ActiveState') == 'failed'}
     else:
         if not args.group or not args.title:
             parser.error('--group and --title are required')

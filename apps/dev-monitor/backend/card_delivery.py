@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import secrets
 import shlex
+import socket
 import sqlite3
 import stat
 import sys
@@ -93,6 +94,26 @@ def send_slack(cards, env):
     if row is None:
         return 0
     card = cards.card(row)
+    batch = [card]
+    # Routine unit faults are one repair handoff, rather than one message per service.
+    # Keep urgent pages and previously sent messages on their original delivery path.
+    if card['level'] == 'normal' and card['group'].startswith('unit:') and not card['resolved_at'] and not card['slack_ts']:
+        with cards.db() as db:
+            batch = [cards.card(r) for r in db.execute('''SELECT * FROM cards
+              WHERE send_next_at<=? AND sent_at IS NULL AND resolved_at IS NULL
+                AND archived_at IS NULL AND "group" LIKE 'unit:%' AND slack_ts IS NULL
+              ORDER BY first_at''', (now(),))]
+        batch = [item for item in batch if item['level'] == 'normal']
+    rendered = batch
+    if card['slack_ts']:
+        # Several cards may share one bot message. Recoveries redraw all its faults,
+        # so recovering one service never erases another service's outstanding work.
+        with cards.db() as db:
+            rendered = [cards.card(r) for r in db.execute('''SELECT * FROM cards
+              WHERE slack_ts=? AND slack_channel IS ? ORDER BY first_at''',
+              (card['slack_ts'], card['slack_channel']))]
+    if card['level'] == 'normal' and card['group'].startswith('unit:'):
+        channel = env.get('SLACK_REPAIR_CHANNEL') or channel
     resolved = bool(card['resolved_at'])
     if resolved and not (bot and card['slack_ts']):
         # Recovery edits a message that was sent; it never posts a new one (nor a webhook follow-up).
@@ -102,9 +123,22 @@ def send_slack(cards, env):
     def escape(value):
         return str(value).replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
     text = ('✅ Resolved: ' if resolved else '🔴 ') + escape(card['title'])
+    repair = env.get('SLACK_REPAIR_MENTION','')
+    if repair and card['group'].startswith('unit:') and not resolved:
+        # Raw Slack markup (a user group tag, an emoji) that hands the fault to a repair agent.
+        text = repair + ' 🔧 ' + escape(card['title']) + ' on ' + escape(socket.gethostname()) + ': please repair it.'
     if card['body']:
         text += '\n'+escape(card['body'])
     text += '\n'+escape(card['source'])+(' ×'+str(card['count']) if card['count']>1 else '')
+    if len(rendered) > 1:
+        outstanding = sum(not item['resolved_at'] and not item['archived_at'] for item in rendered)
+        text = ((repair + ' ' if repair and outstanding else '') + '🔧 Infrastructure repair batch on '
+                + escape(socket.gethostname()) + ': ' + str(outstanding) + ' unresolved.')
+        for item in rendered:
+            text += '\n' + ('✅ ' if item['resolved_at'] or item['archived_at'] else '• ') + escape(item['title'])
+            if item['body']:
+                text += '\n' + escape(item['body'])
+            text += '\n' + escape(item['group']) + ' ×' + str(item['count'])
     payload = {'text':text}
     headers = {'Content-Type':'application/json'}
     if bot:
@@ -119,6 +153,22 @@ def send_slack(cards, env):
         url = webhook
     ok,ts,channel_id = False,None,None
     retry = 30*2**min(card['send_attempts'],6)
+    claim_at = now()
+    claimed_next = (datetime.now(timezone.utc)+timedelta(seconds=retry)).isoformat()
+    claimed = []
+    with cards.db() as db:
+        # Persist the attempt and backoff before calling Slack: if disk is full or SQLite
+        # cannot write, abort before posting instead of resending every 2s forever.
+        for item in batch:
+            cur = db.execute('''UPDATE cards SET send_next_at=?,send_attempts=send_attempts+1
+               WHERE card_id=? AND sent_at IS NULL AND send_next_at<=?
+                 AND (resolved_at IS NOT NULL)=? AND (archived_at IS NOT NULL)=?''',
+               (claimed_next,item['card_id'],claim_at,int(bool(item['resolved_at'])),int(bool(item['archived_at']))))
+            if cur.rowcount:
+                claimed.append(item)
+    if not claimed:
+        return 0
+    batch = claimed
     request = urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers)
     try:
         with urllib.request.urlopen(request,timeout=2) as response:
@@ -137,21 +187,21 @@ def send_slack(cards, env):
     except (OSError,ValueError):
         pass
     with cards.db() as db:
-        current = db.execute('SELECT archived_at,resolved_at FROM cards WHERE card_id=?',(card['card_id'],)).fetchone()
-        # A fault reopened the card during its recovery send: keep the new alert scheduled.
-        if current is None or resolved and not current['resolved_at']:
-            return int(ok)
-        # A recovery can arrive while the HTTP request is in flight. Queue its update
-        # after a successful initial send, and let a manual archive cancel retries.
-        recovered = ok and current['resolved_at'] and not resolved
-        next_at = now() if recovered else None if ok or current['archived_at'] else (datetime.now(timezone.utc)+timedelta(seconds=retry)).isoformat()
-        if ok:
-            # A paged episode is no longer routine for the weekly digest.
-            db.execute('DELETE FROM quiet WHERE "group"=? AND episode_at=COALESCE((SELECT episode_at FROM cards WHERE card_id=?),?)',(card['group'],card['card_id'],card['first_at']))
-        db.execute('''UPDATE cards SET sent_at=?,send_next_at=?,send_attempts=send_attempts+1,
-           slack_ts=COALESCE(?,slack_ts),slack_channel=COALESCE(?,slack_channel),
-           paged_at=COALESCE(paged_at,CASE WHEN ? THEN ? END) WHERE card_id=?''',
-           (now() if ok and not recovered else None,next_at,ts,channel_id if isinstance(channel_id,str) else None,int(ok),now(),card['card_id']))
+        for item in batch:
+            current = db.execute('SELECT archived_at,resolved_at FROM cards WHERE card_id=?',(item['card_id'],)).fetchone()
+            item_resolved = bool(item['resolved_at'])
+            # A fault reopened during its recovery send: retain the newly scheduled alert.
+            if current is None or item_resolved and not current['resolved_at']:
+                continue
+            # Recovery arriving during a post gets an update after that post succeeds.
+            recovered = ok and current['resolved_at'] and not item_resolved
+            next_at = now() if recovered else None if ok or current['archived_at'] else (datetime.now(timezone.utc)+timedelta(seconds=retry)).isoformat()
+            if ok:
+                db.execute('DELETE FROM quiet WHERE "group"=? AND episode_at=COALESCE((SELECT episode_at FROM cards WHERE card_id=?),?)',(item['group'],item['card_id'],item['first_at']))
+            db.execute('''UPDATE cards SET sent_at=?,send_next_at=?,
+               slack_ts=COALESCE(?,slack_ts),slack_channel=COALESCE(?,slack_channel),
+               paged_at=COALESCE(paged_at,CASE WHEN ? THEN ? END) WHERE card_id=?''',
+               (now() if ok and not recovered else None,next_at,ts,channel_id if isinstance(channel_id,str) else None,int(ok),now(),item['card_id']))
     return int(ok)
 
 

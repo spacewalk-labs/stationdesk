@@ -180,6 +180,24 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual('v2', self.engine.load()['apps']['inline-app']['version'])
         self.assertEqual('company updated', (self.root / 'web/inline-app/index.html').read_text())
 
+    def test_update_keeps_a_company_app_the_index_withdrew(self):
+        self.engine.company(self.publish('inline-app', 'v1'))
+        self.engine.add('company:inline-app')
+        index = self.place() / 'index.json'
+        listed = json.loads(index.read_text())
+        listed['apps'] = [row for row in listed['apps'] if row['id'] != 'inline-app']
+        index.write_text(json.dumps(listed))
+        self.assertEqual(0, self.engine.update())
+        entry = self.engine.load()['apps']['inline-app']
+        self.assertEqual('v1', entry['version'])
+        self.assertTrue(Path(entry['dir']).is_dir())
+        with self.assertRaises(KeyError):
+            self.engine.company_add('never-listed')
+        self.fixture('hello')
+        self.engine.add('hello')
+        with self.assertRaises(KeyError):
+            self.engine.company_add('hello')  # a builtin of the same ID is not a withdrawn bundle
+
     def test_legacy_skill_link_follows_versioned_company_update(self):
         path = self.home / '.agents/skills/share-docs'
         original_fixture = self.fixture

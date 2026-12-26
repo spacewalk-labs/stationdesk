@@ -115,7 +115,15 @@ class HubTests(unittest.TestCase):
         self.assertEqual('', rows['hello']['settings_script'])
         (self.root / 'examples/hello/app.toml').write_text('label="App"\nicon="icon.svg"\nport=19940\nsettings_script="/hello/settings.js"\n')
         with patch.object(Hub, 'updates', return_value={'apps': [], 'platform': {'available': None}}):
-            self.assertEqual('/hello/settings.js', {row['id']: row for row in self.hub.apps()['rows']}['hello']['settings_script'])
+            row = {row['id']: row for row in self.hub.apps()['rows']}['hello']
+            self.assertEqual('/hello/settings.js', row['settings_script'])
+            self.assertFalse(row['background'])
+        (self.root / 'examples/hello/app.toml').write_text('label="App"\nicon="icon.svg"\nport=19940\ntile=false\n')
+        (self.root / 'apps/devterm/app.toml').write_text('label="App"\nicon="icon.svg"\nport=19940\ntile=false\n')
+        with patch.object(Hub, 'updates', return_value={'apps': [], 'platform': {'available': None}}):
+            rows_bg = {row['id']: row for row in self.hub.apps()['rows']}
+            self.assertTrue(rows_bg['hello']['background'])
+            self.assertFalse(rows_bg['devterm']['background'])
         self.assertEqual('link', rows[link]['origin'])
         self.assertFalse((self.root / 'state/personal-apps.json').exists())
 

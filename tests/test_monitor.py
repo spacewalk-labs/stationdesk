@@ -266,6 +266,19 @@ class HandlerTests(unittest.TestCase):
         with patch.dict(os.environ, {'STATIONDESK_OWNER': ''}):
             self.assertEqual(403, self.request(method='GET', path='/api/health')[0])
 
+    def test_co_owner_follows_box_toml_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'state'
+            state.mkdir()
+            box = state / 'box.toml'
+            box.write_text('owners = ["owner@example.test", "co@example.test"]\n')
+            with patch.dict(os.environ, {'STATIONDESK_ROOT': tmp}):
+                self.assertEqual((200, {'ok': True}), self.request(method='GET', path='/api/health', owner='co@example.test'))
+                self.assertEqual(403, self.request(method='GET', path='/api/health', owner='stranger@example.test')[0])
+                box.write_text('owners = ["owner@example.test", "next@example.test"]\n')
+                self.assertEqual(403, self.request(method='GET', path='/api/health', owner='co@example.test')[0])
+                self.assertEqual((200, {'ok': True}), self.request(method='GET', path='/api/health', owner='next@example.test'))
+
 
 if __name__ == '__main__':
     unittest.main()

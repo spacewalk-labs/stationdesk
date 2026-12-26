@@ -170,7 +170,9 @@ class Hub:
             rows.append(dict(id=app_id, name=manifest['label'], origin=origin, kind='app',
                              state=('update' if app_id in updating else 'installed') if app_id in installed else 'install',
                              icon=icon, desc=manifest.get('description', ''), desc_ko=manifest.get('description_ko', ''), source=source,
-                             visibility=manifest.get('visibility'), settings_script=manifest.get('settings_script', ''), detail={'Path': str(directory)} if directory is not None else {}))
+                             visibility=manifest.get('visibility'), settings_script=manifest.get('settings_script', ''),
+                             background=manifest.get('tile') is False and app_id not in REQUIRED,
+                             detail={'Path': str(directory)} if directory is not None else {}))
         for app_id, link in self.links().items():
             rows.append(dict(id=app_id, name=link['name'], url=link['url'], origin='company' if app_id in company_links else 'link', kind='link', icon=link.get('icon', ''), glyph=link.get('glyph', ''), desc=link.get('desc', ''), source=link['url'], state='installed' if app_id in installed else 'install', detail={}))
         return dict(rows=rows, updates=updates, company_enabled=catalog.enabled)

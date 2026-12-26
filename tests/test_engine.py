@@ -599,12 +599,12 @@ class EngineTests(unittest.TestCase):
         self.engine.add('hello')
         unit = (self.engine.unit_dir / 'stationdesk-hello.service').read_text()
         self.assertIn('OnFailure=stationdesk-alarm@%n.service', unit)
-        self.assertIn('ExecStopPost=-', unit)
-        self.assertIn('--unit-result "%n"', unit)
+        self.assertNotIn('ExecStopPost', unit)  # OnFailure alone reports each failed attempt
         self.assertIn('--resolves', unit)
         self.assertIn('ExecStartPost=-', unit)
         alarm = (self.engine.unit_dir / 'stationdesk-alarm@.service').read_text()
-        self.assertIn('--group "unit:%i" --level urgent', alarm)
+        self.assertIn('--unit-result "%i"', alarm)
+        self.assertNotIn('urgent', alarm)
         facts = (self.root / 'state/box-facts.md').read_text()
         self.assertIn('stationdesk-card --group <id> --title <message>', facts)
         self.assertIn('| Hello | https://localhost/hello/ |', facts)
@@ -795,6 +795,60 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'malformed'):
             self.read_hook_site('[read]\ndomain = "x; return 200"\napps = ["hello"]\n')
 
+    def test_co_owners_gate_hub_serve_read_hook_and_long_tilde_logins(self):
+        long_login = '~' + ('a' * 60) + '@example.test'
+        site = self.read_hook_site(
+            f'owners = ["owner@example.test", "{long_login}"]\n'
+            '[read]\ndomain = "corp.example.test"\napps = ["hub", "hello"]\n')
+        self.assertNotIn('$stationdesk_owner', site)
+        hub, hello, other = site.split('server {')[1:4]
+        for block in (hub, hello, other):
+            self.assertIn('set $stationdesk_denied 1;', block)
+            self.assertIn('if ($http_tailscale_user_login = "owner@example.test") { set $stationdesk_denied ""; }', block)
+            self.assertIn(f'if ($http_tailscale_user_login = "{long_login}") {{ set $stationdesk_denied ""; }}', block)
+            self.assertIn('if ($stationdesk_denied) { return 403; }', block)
+        self.assertIn('if ($stationdesk_reader = 1) { set $stationdesk_denied ""; }', hello)
+        self.assertNotIn('stationdesk_reader', hub)
+        self.assertNotIn('stationdesk_reader', other)
+        # Single-owner hub also stays owner-only even if "hub" is listed in [read].apps.
+        single = self.read_hook_site('[read]\ndomain = "corp.example.test"\napps = ["hub", "hello"]\n')
+        self.assertNotIn('stationdesk_reader', single.split('server {')[1])
+
+    def test_owners_fallback_and_validation(self):
+        (self.root / 'state/box.toml').write_text('owners = ["first@example.test", "second@example.test"]\n')
+        self.assertEqual(('first@example.test', ''), self.engine.identity())
+        self.assertEqual(('first@example.test', 'second@example.test'), self.engine.owners())
+        self.fixture('hello')
+        env = self.engine.environment('hello', self.root / 'examples/hello', {'port': 19940}, {'hello': {}})
+        self.assertEqual('first@example.test', env['STATIONDESK_OWNER'])
+        self.assertNotIn('STATIONDESK_OWNERS', env)
+        (self.root / 'state/box.toml').write_text('owners = "not-a-list"\n')
+        with self.assertRaisesRegex(ValueError, 'malformed'):
+            self.engine.owners()
+        (self.root / 'state/box.toml').write_text('owners = ["bad owner@example.test"]\n')
+        with self.assertRaisesRegex(ValueError, 'malformed'):
+            self.engine.owners()
+
+    def test_doctor_probes_co_owners(self):
+        self.fixture('hello')
+        (self.root / 'state/box.toml').write_text(
+            'owners = ["owner@example.test", "co@example.test"]\nfqdn = "box.example.test"\n')
+        self.engine.add('hello')
+        seen = []
+        def probe(args, **kwargs):
+            if args[0] == 'curl':
+                seen.append(args)
+                allowed = ('Tailscale-User-Login: owner@example.test' in args
+                           or 'Tailscale-User-Login: co@example.test' in args)
+                return subprocess.CompletedProcess(args, 0, f'{"200" if allowed else "403"} {args[-1]}', '')
+            if args[0] == 'tailscale':
+                return subprocess.CompletedProcess(args, 0, '{}', '')
+            return subprocess.CompletedProcess(args, 0, '', '')
+        with patch.object(engine, 'run', side_effect=probe), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(0, self.engine.doctor())
+        self.assertIn('hello owner-2: OK', output.getvalue())
+        self.assertTrue(any('Tailscale-User-Login: co@example.test' in args for args in seen))
+
     def test_site_and_fragment_rollback_together(self):
         self.fixture('hello')
         self.engine.add('hello')
@@ -878,7 +932,7 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.engine, 'batch', return_value=0) as batch, \
                 patch.object(self.engine, 'project') as project:
             self.assertEqual(0, self.engine.update('devterm'))
-            batch.assert_called_once_with('add', ['devterm'])
+            batch.assert_called_once_with('install', ['devterm'])
             project.assert_called_once_with()
         self.assertEqual(['git', 'fetch'], self.calls[-2][0])
         self.assertEqual(30, self.calls[-2][1]['timeout'])
@@ -888,10 +942,20 @@ class EngineTests(unittest.TestCase):
         with patch.object(self.engine, 'batch', return_value=0) as batch, \
                 patch.object(self.engine, 'project') as project:
             self.assertEqual(0, self.engine.update())
-            batch.assert_called_once_with('add', [])
+            batch.assert_called_once_with('install', [])
             project.assert_called_once_with()
         self.assertEqual([['git', 'fetch'], ['git', 'merge', '--ff-only', '@{u}']],
                          [a for a, _ in self.calls])
+
+    def test_background_app_omits_home_tile_while_keeping_ledger_projection(self):
+        app = self.fixture('worker')
+        (app / 'app.toml').write_text('label = "Worker"\nicon = "icon.svg"\nport = 19940\ntile = false\n')
+        self.engine.add('worker')
+        tiles = json.loads((self.root / 'web/hub/__stationdesk.json').read_text())
+        self.assertEqual([{'id': 'worker', 'tile': False}],
+                         [{'id': t['id'], 'tile': t['tile']} for t in tiles])
+        hub_apps = json.loads((self.root / 'web/hub/__stationdesk-hub.json').read_text())['apps']
+        self.assertIsNone(hub_apps['worker']['tile'])
 
     def test_g3_escapes_app_unit_but_not_transient_sibling(self):
         with patch.object(Path, 'read_text', return_value='0::/user.slice/stationdesk-hello.service'):

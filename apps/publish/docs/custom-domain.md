@@ -87,16 +87,46 @@ http {
         }
         location ~ /\. { return 404; }
         rewrite "^/([a-z0-9][a-z0-9-]{2,63})$" /$1/ permanent;
+        rewrite "^/g/([a-z0-9][a-z0-9-]{2,63})$" /g/$1/ permanent;
         location / {
             root /opt/stationdesk/state/publish/public;
             try_files $uri $uri/index.html =404;
             add_header Cache-Control "no-store" always;
             add_header X-Robots-Tag "noindex, nofollow" always;
         }
-        location ~ "^/g/(?<gslug>[a-z0-9][a-z0-9-]{2,63})(?<gpath>/.*)?$" {
+        location = /__gate_check {
+            internal;
+            proxy_pass http://127.0.0.1:19924/__gate/check;
+            proxy_method GET;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header X-Gate-Slug $gate_slug;
+            proxy_set_header Tailscale-User-Login "";
+        }
+        location @gate_login {
+            rewrite ^ /__gate/page break;
+            proxy_pass http://127.0.0.1:19924;
+            proxy_method GET;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Gate-Slug $gate_slug;
+            proxy_set_header X-Gate-Next $gate_next;
+            proxy_set_header Tailscale-User-Login "";
+        }
+        location ~ "^/g/(?<gslug>[a-z0-9][a-z0-9-]{2,63})/__gate$" {
             if (!-d /opt/stationdesk/state/publish/gated/$gslug) { return 404; }
-            auth_basic "Restricted document";
-            auth_basic_user_file /opt/stationdesk/state/publish/htpasswd/$gslug.htpasswd;
+            rewrite ^ /__gate/login break;
+            proxy_pass http://127.0.0.1:19924;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Gate-Slug $gslug;
+            proxy_set_header Tailscale-User-Login "";
+            client_max_body_size 4k;
+        }
+        location ~ "^/g/(?<gslug>[a-z0-9][a-z0-9-]{2,63})(?<gpath>/.*)$" {
+            if (!-d /opt/stationdesk/state/publish/gated/$gslug) { return 404; }
+            set $gate_slug $gslug;
+            set $gate_next $uri$is_args$args;
+            auth_request /__gate_check;
+            error_page 401 = @gate_login;
             alias /opt/stationdesk/state/publish/gated/$gslug$gpath;
             index index.html;
             error_page 403 =404 @none;
@@ -171,7 +201,9 @@ Publish one test page from the manager (open, then one with a password), then:
 curl -sI https://docs.example.com/<slug>/ | grep -i -e '^HTTP' -e x-robots-tag   # 200 + noindex, nofollow
 curl -s  https://docs.example.com/robots.txt                                      # Disallow: /
 curl -sI https://docs.example.com/g/<gated-slug>/ | head -1                       # 401, no password given
-curl -sI -u user:password https://docs.example.com/g/<gated-slug>/ | head -1      # 200
+curl -sc /tmp/g.jar -o /dev/null -w '%{http_code}\n' -d 'code=<password>' https://docs.example.com/g/<gated-slug>/__gate  # 303
+curl -sb /tmp/g.jar -I https://docs.example.com/g/<gated-slug>/ | head -1         # 200
+rm -f /tmp/g.jar
 curl -sI https://docs.example.com/ | head -1                                      # 404, no listing
 ```
 
@@ -202,7 +234,7 @@ Publish does not do this itself: it keeps writing snapshots to
 
 - **Expiry and revoke stop working for the public.** Publish deletes a snapshot from the box,
   but the uploaded copy stays on Pages until you deploy again without it.
-- **Password-gated pages cannot be served.** `/g/` needs the box's nginx (`auth_basic`).
+- **Password-gated pages cannot be served.** `/g/` needs the box's nginx and publish service.
   Do not upload `$STATE/publish/gated/`; gated publishing stays unusable on this route.
 - **Every change needs a redeploy**, and the manager does not know about it. Its links point at
   the base URL whether or not the deploy has happened.

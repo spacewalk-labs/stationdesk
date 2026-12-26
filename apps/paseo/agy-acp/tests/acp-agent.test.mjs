@@ -1,7 +1,7 @@
 // Unit tests for the pure helpers in acp-agent.ts (model grouping/resolution,
 // tool description) and subprocess-backed live catalog recovery.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -23,18 +23,18 @@ const SAMPLE_MODELS = [
   ['gemini-4-argon-high', 'Gemini 4 Argon (High)'],
   ['gemini-4-argon-medium', 'Gemini 4 Argon (Medium)'],
   ['gemini-4-argon-low', 'Gemini 4 Argon (Low)'],
-  ['gemini-3.8-flash-high', 'Gemini 3.8 Flash (High)'],
-  ['gemini-3.8-flash-medium', 'Gemini 3.8 Flash (Medium)'],
-  ['gemini-3.8-flash-low', 'Gemini 3.8 Flash (Low)'],
+  ['gemini-4-hydrogen-high', 'Gemini 4 Hydrogen (High)'],
+  ['gemini-4-hydrogen-medium', 'Gemini 4 Hydrogen (Medium)'],
+  ['gemini-4-hydrogen-low', 'Gemini 4 Hydrogen (Low)'],
   ['claude-sonnet-4-6', 'Claude Sonnet 4.6 (Thinking)'],
 ];
 
 describe('groupModels', () => {
   it('groups effort variants under one family, sorted low→high', () => {
     const families = groupModels(SAMPLE_MODELS);
-    const flash = families.get('gemini-3.8-flash');
+    const flash = families.get('gemini-4-hydrogen');
     assert.ok(flash);
-    assert.equal(flash.name, 'Gemini 3.8 Flash');
+    assert.equal(flash.name, 'Gemini 4 Hydrogen');
     assert.deepEqual(flash.efforts, ['low', 'medium', 'high']);
   });
 
@@ -56,7 +56,7 @@ describe('groupModels', () => {
 
 describe('parseModelId', () => {
   it('splits a family-effort id', () => {
-    assert.deepEqual(parseModelId('gemini-3.8-flash-high'), { family: 'gemini-3.8-flash', effort: 'high' });
+    assert.deepEqual(parseModelId('gemini-4-hydrogen-high'), { family: 'gemini-4-hydrogen', effort: 'high' });
   });
 
   it('leaves an id with no effort suffix as its own family', () => {
@@ -72,7 +72,7 @@ describe('resolveAgyModel', () => {
   const families = groupModels(SAMPLE_MODELS);
 
   it('returns the exact family-effort id when the effort is offered', () => {
-    assert.equal(resolveAgyModel(families, 'gemini-3.8-flash', 'high'), 'gemini-3.8-flash-high');
+    assert.equal(resolveAgyModel(families, 'gemini-4-hydrogen', 'high'), 'gemini-4-hydrogen-high');
   });
 
   it('falls back to the nearest offered effort, higher on a tie', () => {
@@ -81,7 +81,7 @@ describe('resolveAgyModel', () => {
   });
 
   it('defaults to medium when no effort is requested', () => {
-    assert.equal(resolveAgyModel(families, 'gemini-3.8-flash', undefined), 'gemini-3.8-flash-medium');
+    assert.equal(resolveAgyModel(families, 'gemini-4-hydrogen', undefined), 'gemini-4-hydrogen-medium');
     assert.equal(resolveAgyModel(families, 'gemini-4-argon', undefined), 'gemini-4-argon-medium');
   });
 
@@ -263,8 +263,9 @@ process.stdout.write('gemini-3.7-flash-medium\\tGemini 3.7 Flash (Medium)\\n');
       const catalog = await agent.getModelCatalog();
       assert.deepEqual(catalog.list, [['gemini-3.7-flash-medium', 'Gemini 3.7 Flash (Medium)']]);
       assert.ok(catalog.families.has('gemini-3.7-flash'));
-      assert.ok(!catalog.families.has('gemini-3.8-flash'), 'no fabricated fallback models');
-      assert.equal(await agent.getModelCatalog(), catalog, 'successful catalog is cached');
+      assert.ok(!catalog.families.has('gemini-4-hydrogen'), 'no fabricated fallback models');
+      assert.deepEqual(await agent.getModelCatalog(), catalog);
+      assert.equal(await readFile(count, 'utf8'), '3', 'later reads consult the provider again');
     } finally {
       agent.closeAll();
       await rm(dir, { recursive: true, force: true });

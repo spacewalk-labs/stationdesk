@@ -68,6 +68,18 @@ class PublishPortTests(unittest.TestCase):
             self.assertEqual(200, self.request('/repair-broken', 'POST', origin='https://desk.test')[0])
             self.assertEqual(200, self.request('/repair-broken', 'POST', origin='http://desk.test')[0])
 
+    def test_co_owner_follows_box_toml_live(self):
+        state = self.root / 'state'
+        state.mkdir()
+        box = state / 'box.toml'
+        box.write_text('owners = ["owner@example.test", "co@example.test"]\n')
+        with patch.dict(os.environ, {'STATIONDESK_ROOT': str(self.root)}):
+            self.assertEqual(200, self.request('/list', owner='co@example.test')[0])
+            self.assertEqual(403, self.request('/list', owner='stranger@example.test')[0])
+            box.write_text('owners = ["owner@example.test", "next@example.test"]\n')
+            self.assertEqual(403, self.request('/list', owner='co@example.test')[0])
+            self.assertEqual(200, self.request('/list', owner='next@example.test')[0])
+
     def test_existing_publish_route_and_hidden_smoke_name_remain_supported(self):
         source = self.root / 'source.txt'
         source.write_text('original')
@@ -187,9 +199,8 @@ class PublishPortTests(unittest.TestCase):
         self.assertFalse((self.root / 'public' / result['slug']).exists())
 
     def test_expired_open_and_gated_keep_history_republish_url_and_remove(self):
-        self.app.GATED_ENABLED = True
         for mode in ('open', 'gated'):
-            with self.subTest(mode=mode), patch.object(self.app, '_htpasswd_hash', return_value='user:$2y$hash'):
+            with self.subTest(mode=mode):
                 ok, published = self.app.publish_public('entry.html', 1, OWNER, mode, 'test-password')
                 self.assertTrue(ok, published)
                 slug = published['slug']
@@ -197,13 +208,15 @@ class PublishPortTests(unittest.TestCase):
                 with patch.object(self.app.time, 'time', return_value=published['expiry'] + 1):
                     self.assertIn(slug, self.app._local_sweep_only())
                     self.assertFalse((content_root / slug).exists())
-                    self.assertFalse((self.root / 'auth' / (slug + '.htpasswd')).exists())
-                    auth = self.root / 'auth' / (slug + '.htpasswd')
+                    self.assertFalse((self.root / 'auth' / (slug + '.gate')).exists())
+                    auth = self.root / 'auth' / (slug + '.gate')
+                    legacy_auth = self.root / 'auth' / (slug + '.htpasswd')
                     if mode == 'gated':
-                        # Simulate a stale credential left after content cleanup.
-                        # Reconcile must remove it even when sweep can skip the
-                        # already-expired, absent snapshot directory.
-                        auth.write_text('user:$2y$stale')
+                        # Simulate stale credentials left after content cleanup.
+                        # Reconcile must remove both .gate and legacy .htpasswd files
+                        # even when sweep can skip the already-expired, absent snapshot.
+                        auth.write_text('scrypt$16384$8$1$00$00\n')
+                        legacy_auth.write_text('user:$2y$stale\n')
                     # Listing repeatedly reconciles disk and state; the expired
                     # history must survive both sweeps and a subsequent visit.
                     for _ in range(2):
@@ -212,6 +225,7 @@ class PublishPortTests(unittest.TestCase):
                         self.assertTrue(items[0]['expired'])
                         self.assertEqual(published['url'], items[0]['url'])
                         self.assertFalse(auth.exists())
+                        self.assertFalse(legacy_auth.exists())
                     self.assertEqual([], self.app.public_list('other@example.test')['items'])
                     self.assertFalse(self.app.public_revoke(slug, 'other@example.test')['ok'])
                 ok, republished = self.app.publish_public('entry.html', 24, OWNER, mode, 'test-password')
@@ -226,15 +240,15 @@ class PublishPortTests(unittest.TestCase):
                     self.assertNotIn(slug, json.loads(Path(self.app.STATE_FILE).read_text())['items'])
 
     def test_password_gate_hash_is_not_in_public_snapshot_or_state(self):
-        self.app.GATED_ENABLED = True
-        with patch.object(self.app, '_htpasswd_hash', return_value='user:$2y$hash'):
-            ok, result = self.app.publish_public('entry.html', 24, OWNER, 'gated', 'my-password')
+        ok, result = self.app.publish_public('entry.html', 24, OWNER, 'gated', 'my-password')
         self.assertTrue(ok, result)
         self.assertIn('/g/', result['url'])
         self.assertFalse((self.root / 'public' / result['slug']).exists())
         self.assertTrue((self.root / 'gated' / result['slug'] / 'index.html').is_file())
-        auth = self.root / 'auth' / (result['slug'] + '.htpasswd')
-        self.assertIn('$2y$', auth.read_text())
+        auth = self.root / 'auth' / (result['slug'] + '.gate')
+        self.assertTrue(auth.read_text().startswith('scrypt$'))
+        self.assertEqual(0o600, auth.stat().st_mode & 0o777)
+        self.assertEqual(0o700, (self.root / 'auth').stat().st_mode & 0o777)
         self.assertNotIn('my-password', Path(self.app.STATE_FILE).read_text())
         self.assertTrue(self.app.public_revoke(result['slug'], OWNER)['ok'])
         self.assertFalse(auth.exists())

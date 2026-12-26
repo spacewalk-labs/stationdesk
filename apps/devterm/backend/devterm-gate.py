@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
 import threading
 import time
+import tomllib
 from urllib.parse import parse_qs, unquote, urlsplit
 
 APP = Path(__file__).resolve().parents[1]
@@ -61,6 +62,21 @@ def secret_metadata():
     return result
 
 
+def allowed_owners():
+    owners = {OWNER} if OWNER else set()
+    root = os.environ.get('STATIONDESK_ROOT', '')
+    if root:
+        box = Path(root) / 'state/box.toml'
+        try:
+            if box.is_file():
+                raw = tomllib.loads(box.read_text()).get('owners') or []
+                if isinstance(raw, list):
+                    owners.update(item.strip().lower() for item in raw if isinstance(item, str) and item.strip())
+        except (OSError, ValueError):
+            pass
+    return owners
+
+
 def tmux(*args):
     return subprocess.run(['tmux', *args], capture_output=True, text=True)
 
@@ -89,7 +105,8 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         try:
             # Second owner check, including direct loopback access and WS upgrades.
-            if not OWNER or self.headers.get('Tailscale-User-Login', '').strip().lower() != OWNER:
+            caller = self.headers.get('Tailscale-User-Login', '').strip().lower()
+            if not caller or (caller != OWNER and caller not in allowed_owners()):
                 return self.reply(403, {'error': 'owner required'})
             url = urlsplit(self.path)
             path, query = url.path, parse_qs(url.query)

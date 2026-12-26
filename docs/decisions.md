@@ -87,26 +87,33 @@
   Same group, run declaration and link merge; count increases, urgency and peek
   only increase. Changed title/body resets read state; resolves archives a group
   or card. A later event reopens the resolved card instead of adding one, unread
-  with its alert and run offered again, so a restart loop is one card ×N; a card
-  the owner archived stays closed.
+  with its alert and run offered again; a card the owner archived stays closed.
+  A `unit:` group alerts (unread and peek) once per episode instead: when systemd
+  gives up, or when it still fails 15 minutes after the episode began. Other
+  attempts only raise the count, so a restart loop is one quiet card ×N.
   Another account on the box can publish cards: `sudo apps/dev-monitor/spool-writers.sh <account>`
   puts it in one group (default `stationdesk-card-writers`) and makes the spool dirs 0710 / `tmp`,`new`
   setgid+sticky 3770 (`bad` stays box-user only). The collector reads `new/` with O_NOFOLLOW, and
   `stationdesk-card` writes 0644 files; the directory modes, not the file mode, keep others out.
   Read cards idle for 48 hours archive; data expires after 180 days.
-- Engine app units use `OnFailure=stationdesk-alarm@%n.service`. `ExecStopPost`
-  also observes abnormal exits before automatic restarts, and `ExecStartPost`
-  emits recovery. Notification hooks cannot fail an app start. A final failure
-  can increment the same group's count through both failure hooks.
+- Engine app units use `OnFailure=stationdesk-alarm@%n.service`, which systemd
+  triggers for every failed attempt, restarting or not; the card asks for a peek
+  only when the unit is `failed` (systemd gave up). `ExecStartPost` emits recovery.
+  Notification hooks cannot fail an app start.
 - Porthole reads the inbox preview every 30 seconds. Unread count alone does not
   animate. Peek animates for 15 seconds (normal) or 90 seconds (urgent); closing
   it does not mark the card read. The first visit establishes a watermark.
-  Optional `/accounts/status.json` is `{ "status": "normal" | "warning" | "critical" }`:
-  warning animates at six seconds per orbit, critical at two; absent means no ring.
-  An installed accounts app's `web/accounts/porthole.json` may name `account_alert`, a
-  `http://127.0.0.1:` URL answering `{ "level": "none" | "warn" | "crit", "reason", ... }` for
-  the account in use; status takes the worse of sign-in state and that grade, so a spent quota
-  lights the ring and the menu says why. Unreadable means no grade.
+  `/accounts/status.json` delivers a `notice` (`null` or an object with `level`, `kind` and
+  its display facts). The same notice sets the ring and explains it in the menu.
+  Warning animates at six seconds per orbit, critical at two. A null notice leaves the ring off.
+  An installed accounts app's `web/accounts/porthole.json` can name an `account_alert` loopback
+  endpoint for the active accounts. Dev Monitor selects one notice from the CLI observations
+  and the provider decision. The hub and other box-wide pages show the most severe
+  sign-in fault or confirmed quota exhaustion, with the provider first on ties.
+  Paseo receives `notices` by provider and uses only its focused local agent's entry.
+  A healthy, unknown or unfocused session leaves its ring off.
+  An unreadable provider response contributes no grade. Legacy clients also receive
+  `status` (`ok`, `warning`, `critical`) and compatible details from the selected box notice.
   Reduced motion disables animation.
 
 ## Port allocation
